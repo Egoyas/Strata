@@ -272,10 +272,16 @@ int main(int argc, char** argv) {
     cudaStream_t s = nullptr;
     check(cudaStreamCreate(&s), "stream");
     int bad = 0;
-    bad += test_argmax(rng, s);
+    if (strata::kernels::multi_block_head_ops() && strata::kernels::argmax_rows_scratch_bytes(8) != 0) {
+        bad += test_argmax(rng, s);
+    } else {
+        std::printf("argmax_rows, row_top_prob_split: skipped (not built for this backend)\n");
+    }
     bad += test_mapped_multi(rng, s);
     bad += test_quantize_q8_0_scaled(rng, s);
-    if (do_bench && bad == 0) bench_head_ops(s);
+    if (do_bench && bad == 0 && strata::kernels::multi_block_head_ops() &&
+        strata::kernels::argmax_rows_scratch_bytes(8) != 0)
+        bench_head_ops(s);
     (void) cudaStreamDestroy(s);
     std::printf("verify_parity: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
