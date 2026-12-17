@@ -2150,7 +2150,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_fast_kernel(GrMulti m) {
 __device__ __forceinline__ float xor8(float v) {
 #pragma unroll
 #if defined(__HIPCC__)
-    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+    for (int o = 4; o > 0; o >>= 1) v += strata_shfl_xor_w(v, o, 64);
 #else
     for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
 #endif
@@ -2286,7 +2286,7 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
         if (k >= T) break;
         float v = acc[k];
 #pragma unroll
-        for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off, 64);
+        for (int off = 32; off > 0; off >>= 1) v += strata_shfl_xor_w(v, off, 64);
         if (lane == 0) part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + (inject_block ? LR + row : row)] = v;
     }
 }
