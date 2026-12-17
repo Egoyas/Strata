@@ -760,7 +760,10 @@ bool kv_host_lazy_env() {
     const char* e = std::getenv("STRATA_KV_HOST_LAZY");
     if (e != nullptr && e[0] != '\0') {
         if (e[0] != '1') return false;
-#if defined(__linux__)
+#if defined(STRATA_HIP_GFX906)
+        std::fprintf(stderr, "strata: STRATA_KV_HOST_LAZY=1 is not supported on HIP (host-registered memory is not UVA); ignoring\n");
+        return false;
+#elif defined(__linux__)
         return true;
 #else
         static bool warned = false;
@@ -771,7 +774,9 @@ bool kv_host_lazy_env() {
         return false;
 #endif
     }
-#if defined(__linux__)
+#if defined(STRATA_HIP_GFX906)
+    return false;                                  // the wave64 build does not use the auto rule
+#elif defined(__linux__)
     return g_kv_host_lazy_auto == 1;
 #else
     return false;
