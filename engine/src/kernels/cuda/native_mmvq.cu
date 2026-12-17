@@ -3680,7 +3680,13 @@ void launch_check() {
 // 2 KB row spent most of its time being launched and joined.  The SAME kernel serves every column count 1..8, so a
 // column's sums do not depend on how many columns (verify tokens) ride along.  STRATA_MMVQ_WAVE=0: the CUDA layout.
 bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
-template<typename F, int NCOLS, int R>
+// P2b opt-in: prefetch the next K-block's weights into registers (bit-exact; default off for A/B, see
+// notes/decode-optimization.md).  Registers +3..5 may lower occupancy on the large head matrices.
+bool g_wave_pf = [] {
+    const char* v = std::getenv("STRATA_MMVQ_WAVE_PF");
+    return v && std::string(v) == "1";
+}();
+template<typename F, int NCOLS, int R, bool PF = false>
 __launch_bounds__(256)
 __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
@@ -3693,36 +3699,77 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
     const int x_stride = n_in / Q8K;
     const int kqs = F::kqs(lane);
     float tmp[NCOLS][R] = {};
-    for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
-        const int kby = kbx * F::KBY;
+    if constexpr (PF) {
+        // Prefetch w for the next K block while the current one is applied.  The accumulation order and the
+        // expression per (j, i) are identical to the non-prefetch loop below (bit-exact).
+        int kbx = lane / F::T;
+        typename F::W wcur[R], wnxt[R];
+        if (kbx < blocks_per_row) {
 #pragma unroll
-        for (int i = 0; i < R; ++i) {
-            if (row0 + i < n_out) {
-                const typename F::W wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+            for (int i = 0; i < R; ++i)
+                if (row0 + i < n_out) wcur[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+        }
+        for (; kbx < blocks_per_row; kbx += BPIW) {
+            const int kn = kbx + BPIW;
+            if (kn < blocks_per_row) {
 #pragma unroll
-                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                for (int i = 0; i < R; ++i)
+                    if (row0 + i < n_out) wnxt[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kn, kqs);
+            }
+            const int kby = kbx * F::KBY;
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                if (row0 + i < n_out) {
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j)
+                        tmp[j][i] += F::apply(wcur[i], x + std::size_t(j) * x_stride + kby, kqs);
+                }
+            }
+            if (kn < blocks_per_row) {
+#pragma unroll
+                for (int i = 0; i < R; ++i)
+                    if (row0 + i < n_out) wcur[i] = wnxt[i];
+            }
+        }
+    } else {
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
+            const int kby = kbx * F::KBY;
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                if (row0 + i < n_out) {
+                    const typename F::W wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                }
             }
         }
     }
+    // Batched XOR tree: one `off` step across all NCOLS x R accumulators, so the compiler schedules the
+    // ds_bpermute/ds_swizzle/dpp batch with shared waitcnt instead of one wait per value per step.  Each
+    // accumulator performs the same additions in the same order (bit-exact).
 #pragma unroll
-    for (int j = 0; j < NCOLS; ++j)
+    for (int off = 32; off > 0; off >>= 1)
 #pragma unroll
-        for (int i = 0; i < R; ++i) {
-            float v = tmp[j][i];
+        for (int j = 0; j < NCOLS; ++j)
 #pragma unroll
-            for (int off = 32; off > 0; off >>= 1) v += strata_shfl_xor_w(v, off, 64);
-            if (lane == 0 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = v;
-        }
+            for (int i = 0; i < R; ++i)
+                tmp[j][i] += strata_shfl_xor_w(tmp[j][i], off, 64);
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+    }
 }
 template<typename F, int NCOLS>
 void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     // R rows a wavefront (S30 experiment, gfx906): the per-row arithmetic and its k order do not depend on R, so
-    // every row's sum is bitwise the R=1 output (mmvq_multi_parity).  R > 1 cuts the wave count and lets a wave
-    // keep several rows' weight loads in flight; the q8_1 activation words are then read once per row (L1 hits).
-    // STRATA_MMVQ_WAVE_R=2 or 4 (default 1) applies where the row count pays (n_out >= 2560; the test
-    // hook STRATA_MMVQ_WAVE_R_MINOUT=<n>, default 2560, lets mmvq_multi_parity exercise the wide shapes too).
+    // every row's sum is bitwise the R=1 output (mmvq_multi_parity).  STRATA_MMVQ_WAVE_R=2 or 4 (default 1) and
+    // the test hook STRATA_MMVQ_WAVE_R_MINOUT=<n> (default 2560) are the upstream switches; the gfx803 port adds
+    // the opt-in prefetch below (STRATA_MMVQ_WAVE_PF=1), which only changes when the next K-block is loaded.
     static const int g_wave_r = [] {
         const char* v = std::getenv("STRATA_MMVQ_WAVE_R");
         const int r = v != nullptr ? std::atoi(v) : 1;
@@ -3736,13 +3783,16 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
     const int rows = (g_wave_r > 1 && n_out >= g_wave_r_minout) ? g_wave_r : 1;
     if (rows == 4) {
         const unsigned blocks = unsigned((std::size_t(n_out) + 4 * 4 - 1) / (4 * 4));
-        native_mmvq_wave_kernel<F, NCOLS, 4><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        if (g_wave_pf) native_mmvq_wave_kernel<F, NCOLS, 4, true><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        else native_mmvq_wave_kernel<F, NCOLS, 4><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
     } else if (rows == 2) {
         const unsigned blocks = unsigned((std::size_t(n_out) + 4 * 2 - 1) / (4 * 2));
-        native_mmvq_wave_kernel<F, NCOLS, 2><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        if (g_wave_pf) native_mmvq_wave_kernel<F, NCOLS, 2, true><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        else native_mmvq_wave_kernel<F, NCOLS, 2><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
     } else {
         const unsigned blocks = unsigned((std::size_t(n_out) + 4 - 1) / 4);
-        native_mmvq_wave_kernel<F, NCOLS, 1><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        if (g_wave_pf) native_mmvq_wave_kernel<F, NCOLS, 1, true><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        else native_mmvq_wave_kernel<F, NCOLS, 1><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
     }
 }
 template<typename F>
