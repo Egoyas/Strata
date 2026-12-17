@@ -63,7 +63,8 @@ __global__ void combine(const float* parts_, const float* weights_,
     for (int expert = 1; expert < k; ++expert) {
         float p = parts[int64_t(expert) * n_embd + col];
         if (ZADD) p = 0.0f + p;
-        sum += p * weights[expert];
+        // documented contract: first product rounded, then one FMA per expert in order (matches combine_k_vec4 / host replay)
+        sum = fmaf(p, weights[expert], sum);
     }
     if constexpr (GATED) {
         // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added

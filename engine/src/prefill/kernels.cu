@@ -3001,6 +3001,13 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
 // gdn_out_norm_kernel's body over a grid-stride walk of the (token, head) rows: the old kernel launched a 128-thread
 // block per row (T * 48 blocks; ~45 GB/s on the 8060S).  The same code per row (the same compiled arithmetic: a wave
 // per row with four values per lane rounded differently in its first xor step).
+// Explicit first-step FMA contract shared by both norm kernels (gfx803 otherwise contracts one and not the other).
+__device__ __forceinline__ float gdn_sum_sq_w32(float oc) {
+    float sp = __fmaf_rn(oc, oc, __shfl_xor_sync(0xffffffffu, __fmul_rn(oc, oc), 16));
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) sp = __fadd_rn(sp, __shfl_xor_sync(0xffffffffu, sp, o));
+    return sp;
+}
 template <bool WY>
 __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                               float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
@@ -3012,9 +3019,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
         const float oc = y[at];
         // (warp_sum as the compiler built it: the first xor step adds the partner's rounded square to an unrounded own
         // one, an fma; spelled out so neither instance's contraction can differ)
-        float sp = __fmaf_rn(oc, oc, __shfl_xor_sync(0xffffffffu, __fmul_rn(oc, oc), 16));
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) sp = __fadd_rn(sp, __shfl_xor_sync(0xffffffffu, sp, o));
+        float sp = gdn_sum_sq_w32(oc);
         __syncthreads();                               // the previous row's sums are read
         if ((col & 31) == 0) wsum[col >> 5] = sp;
         __syncthreads();
@@ -3500,7 +3505,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     const int head = blockIdx.y, col = threadIdx.x;
     const size_t at = (size_t) t * HV * S + (size_t) head * S + col;
     const float oc = y[at];
-    float sp = warp_sum(oc * oc);
+    float sp = gdn_sum_sq_w32(oc);
     if ((col & 31) == 0) wsum[col >> 5] = sp;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];

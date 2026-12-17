@@ -658,7 +658,10 @@ bool kv_host_lazy_env() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_KV_HOST_LAZY");
         if (e == nullptr || e[0] != '1') return false;
-#if defined(__linux__)
+#if defined(STRATA_HIP_GFX906)
+        std::fprintf(stderr, "strata: STRATA_KV_HOST_LAZY=1 is not supported on HIP (host-registered memory is not UVA); ignoring\n");
+        return false;
+#elif defined(__linux__)
         return true;
 #else
         std::fprintf(stderr, "strata: STRATA_KV_HOST_LAZY=1 is supported on Linux only; ignoring\n");
