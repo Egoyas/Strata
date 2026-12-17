@@ -3710,7 +3710,7 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
         for (int i = 0; i < R; ++i) {
             float v = tmp[j][i];
 #pragma unroll
-            for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off, 64);
+            for (int off = 32; off > 0; off >>= 1) v += strata_shfl_xor_w(v, off, 64);
             if (lane == 0 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = v;
         }
 }
