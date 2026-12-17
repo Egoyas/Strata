@@ -470,6 +470,14 @@ int check_tables() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(STRATA_HIP_GFX906)
+    // Interleaved q8_1 MMVQ and its row tables exist only in the CUDA build
+    // (native_mmvq.cu's `#else // STRATA_HIP_GFX906` stubs).  Nothing to test here.
+    (void) argc;
+    (void) argv;
+    std::printf("mmvq_il_parity: SKIP (interleaved q8_1 MMVQ is CUDA-only; STRATA_HIP_GFX906 build)\n");
+    return 77;
+#endif
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     const bool emit = bench && argc > 2 && std::string(argv[2]) == "--emit-table";
     for (int i = 1; i < argc; ++i) {
