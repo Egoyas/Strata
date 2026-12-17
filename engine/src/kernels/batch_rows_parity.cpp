@@ -341,7 +341,7 @@ void conv_case(const std::vector<int>& ntok, bool commit) {
     report(name, same);
 }
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
 static void set_plan_fast_env(const char* val) {
 #ifdef _WIN32
     _putenv_s("STRATA_RESIDENT_PLAN_FAST", val ? val : "");
@@ -470,7 +470,7 @@ void indexed_plan_boundaries() {
 }  // namespace
 
 int main(int argc, char** argv) {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     const int max_plan_entries = (k::kVerifyMaxT * (int) strata::core::kCompiledGeometry.n_expert_used > 512) ? 1024
         : (k::kVerifyMaxT > 16 ? 512 : (k::kVerifyMaxT > k::kVerifyNarrowT ? 256 : 128));
     if (argc == 2 && std::strcmp(argv[1], "--plan-bench") == 0) {
@@ -507,7 +507,7 @@ int main(int argc, char** argv) {
         conv_case(std::vector<int>(16, 1), false);
         conv_case(std::vector<int>(16, 1), true);
     }
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     indexed_plan_boundaries();
     for (int t : {1, 8, 32, 64}) if (t <= k::kVerifyMaxT)
         for (int k : {8, 10}) if (t * k <= max_plan_entries)
