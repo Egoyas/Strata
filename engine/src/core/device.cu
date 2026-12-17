@@ -26,10 +26,7 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
 }
 #endif
 
-#if defined(STRATA_USE_HIP)
-#if !defined(STRATA_HIP_ARCHS)
-#error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake"
-#endif
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
 // "gfx1201:sramecc-:xnack-" -> "gfx1201"
 std::string base_arch(const char* gcn_arch_name) {
     std::string arch(gcn_arch_name);
@@ -37,6 +34,12 @@ std::string base_arch(const char* gcn_arch_name) {
     if (colon != std::string::npos) arch.resize(colon);
     return arch;
 }
+#endif
+
+#if defined(STRATA_USE_HIP)
+#if !defined(STRATA_HIP_ARCHS)
+#error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake"
+#endif
 
 bool compiled_for(const std::string& arch) {
     const std::string list = STRATA_HIP_ARCHS;
@@ -98,7 +101,7 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
         return false;
     }
     char buf[160];
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     std::snprintf(buf, sizeof(buf), "arch %s, %.1f GiB, wave%d", base_arch(p.gcnArchName).c_str(),
                   (double) p.totalGlobalMem / (1024.0 * 1024 * 1024), p.warpSize);
 #else
@@ -278,6 +281,7 @@ DeviceInfo device_info(int ordinal) {
     d.cc_major = p.major;
     d.cc_minor = p.minor;
     d.multi_processor_count = p.multiProcessorCount;
+    d.warp_size = p.warpSize;
 
     size_t free_b = 0, total_b = 0;
     check(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
