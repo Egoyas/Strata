@@ -27,6 +27,10 @@
 #define cudaError_t hipError_t
 #define cudaSuccess hipSuccess
 #define cudaErrorNotReady hipErrorNotReady
+#define cudaErrorInvalidValue hipErrorInvalidValue
+#define cudaErrorUnknown hipErrorUnknown
+#define cudaErrorInvalidDevice hipErrorInvalidDevice
+#define cudaErrorNotSupported hipErrorNotSupported
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
@@ -45,6 +49,7 @@
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
 #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
+#define cudaStreamCaptureMode hipStreamCaptureMode
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
 #define cudaStreamCaptureStatusActive hipStreamCaptureStatusActive
@@ -69,6 +74,11 @@
 // counterpart constant, so spell it out (the carveout attribute takes an int percentage).
 #define cudaSharedmemCarveoutMaxShared 100
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
+#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
+#define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
+#define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
+#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
 #define cudaDevAttrClockRate hipDeviceAttributeClockRate
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
@@ -96,6 +106,11 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
 #define cudaDeviceGetAttribute strata_device_get_attribute
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
+#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
+#define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
+#define cudaGetSymbolAddress hipGetSymbolAddress
+#define cudaPointerGetAttributes hipPointerGetAttributes
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
 #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
@@ -112,6 +127,7 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
+#define cudaMemset2DAsync hipMemset2DAsync
 // Mapped host memory is how the GPU and the CPU talk inside a running graph (the doorbells, the CPU experts'
 // results, the verify flags): a kernel spins on a word the CPU writes, and the CPU on a word the kernel writes.
 // On AMD that needs FINE-GRAINED (coherent) memory - coarse-grained host memory may sit in the GPU's L2 for the
@@ -205,20 +221,23 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
 #define STRATA_SHFL_W_I(d, a, b, ...) b
 #define STRATA_SHFL_W_GIVEN(w) (w)
 #define STRATA_SHFL_W_DEFAULT(...) 32
-#define __all_sync(mask, pred) __all(pred)
-#define __any_sync(mask, pred) __any(pred)
-
 static __device__ __forceinline__ unsigned int strata_ballot32(int pred) {
     const unsigned long long b = __ballot(pred);
     return (unsigned int) (b >> (__lane_id() & 32u));
 }
 #define __ballot_sync(mask, pred) strata_ballot32(pred)
+static __device__ __forceinline__ int strata_any32(int pred) { return strata_ballot32(pred) != 0; }
+static __device__ __forceinline__ int strata_all32(int pred) { return strata_ballot32(!pred) == 0; }
+#define __all_sync(mask, pred) strata_all32(pred)
+#define __any_sync(mask, pred) strata_any32(pred)
 #define __activemask() ((unsigned int) (__ballot(1) >> (__lane_id() & 32u)))
 
 static __device__ __forceinline__ void strata_syncwarp() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    // gfx8/gfx9: fence "wavefront" and wave_barrier are no-ops in codegen; workgroup/local emits s_waitcnt lgkmcnt(0),
+    // which is what orders the LDS accesses of the logical 32-lane half-wave.
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 #define __syncwarp(...) strata_syncwarp()
 
