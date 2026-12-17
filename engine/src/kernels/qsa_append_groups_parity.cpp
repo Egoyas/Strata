@@ -9,10 +9,10 @@
 
 namespace k = strata::kernels;
 static void ck(cudaError_t e) { if (e != cudaSuccess) { std::fprintf(stderr, "%s\n", cudaGetErrorString(e)); std::exit(2); } }
-template<class T> T* managed(size_t n) { T* p; ck(cudaMallocManaged(&p, n * sizeof(T))); std::memset(p, 0, n * sizeof(T)); return p; }
+template<class T> T* managed(size_t n) { void* vp = nullptr; ck(hipMallocManaged(&vp, n * sizeof(T))); T* p = static_cast<T*>(vp); std::memset(p, 0, n * sizeof(T)); return p; }
 template<class T> struct Mapped {
     T *host, *dev;
-    explicit Mapped(size_t n) { ck(cudaHostAlloc(&host, n * sizeof(T), cudaHostAllocMapped)); ck(cudaHostGetDevicePointer(&dev, host, 0)); std::memset(host, 0, n * sizeof(T)); }
+    explicit Mapped(size_t n) { ck(cudaHostAlloc(&host, n * sizeof(T), cudaHostAllocMapped)); void* dp = nullptr; ck(cudaHostGetDevicePointer(&dp, host, 0)); dev = static_cast<T*>(dp); std::memset(host, 0, n * sizeof(T)); }
 };
 struct Slot {
     int8_t *kq, *vq;
