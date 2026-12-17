@@ -260,7 +260,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         int dev0 = -1;
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = std::getenv("STRATA_HEAD_HOST") != nullptr;
-#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)
         const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
         const char* np = std::getenv("STRATA_PEER_NO_P2P");
 #ifdef STRATA_Q4_LITE
