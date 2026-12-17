@@ -2,6 +2,7 @@
 // split's later stages run each prompt chunk on a fresh std::async thread) must not leave a stream and an event behind
 // each.  Synthetic 4 KiB copies, no model; needs a CUDA device (skips, exit 77, without one).
 #include "conversation_copy.hpp"
+#include "strata/program/conv_cache.hpp"
 
 #include <atomic>
 #include <cstdio>
