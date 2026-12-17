@@ -80,10 +80,15 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, con
 /// #2409: what a conversation restore can allocate on a card. It writes into session buffers that already exist; the one
 /// thing it may create is the calling thread's private copy stream for that card (conversation_copy.hpp), which it takes
 /// from the pool of finished threads when there is one, and the first launch of the two small residency kernels loads
-/// their code. A stream and an event cost well under 2 MiB where it was measured (conversation_copy_streams_test prints
-/// it); 64 MiB covers both many times over and is far below the reserves (--vram-reserve-mib 700), so the check can only
-/// fire on a card that is really full.
+/// their code. A stream and an event cost well under 2 MiB where it was measured (CUDA; conversation_copy_streams_test
+/// prints it); 64 MiB covers both many times over and is far below the reserves (--vram-reserve-mib 700), so the check can
+/// only fire on a card that is really full.  HIP reserves a queue and its scratch at stream creation (~150 MiB on
+/// gfx803, measured by the same test), so the guard is larger there.
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+constexpr uint64_t kRestoreFirstUseMib = 256;
+#else
 constexpr uint64_t kRestoreFirstUseMib = 64;
+#endif
 
 /// Whether a parked snapshot can be restored without a first-use allocation failing: every card for which the restore
 /// would have to create its copy stream (`stream_ready[i]` false) must have `need_bytes` free. A card that already has a

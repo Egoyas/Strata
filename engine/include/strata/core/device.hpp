@@ -26,6 +26,7 @@ struct DeviceInfo {
     uint64_t free_bytes = 0;
     int driver_version = 0, runtime_version = 0;
     int multi_processor_count = 0;
+    int warp_size = 0;             // HIP: wavefront size (32 or 64; 64 on the gfx906/gfx803 compat build)
     std::string arch;              // HIP: gcnArchName without its feature suffix ("gfx1201"); empty on CUDA
 };
 
