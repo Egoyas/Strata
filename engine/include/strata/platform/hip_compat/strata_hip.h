@@ -212,10 +212,28 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
 
 // Logical 32-lane warps (see the header comment).  The width argument, when given, wins.
+// __shfl_xor_sync goes through ds_bpermute directly for 4-byte values: HIP's __shfl_xor wraps each step in
+// lane bounds checks and a waitcnt per shuffle, while an XOR lane permutation is one ds_bpermute (and the
+// compiler folds the 4/2/1 steps into ds_swizzle / v_add_f32_dpp).  Bit-identical by construction
+// (src = lane ^ m, which stays in the width group while m < width).
+template <typename T>
+static __device__ __forceinline__ T strata_shfl_xor_w(T v, int m, int width) {
+    if constexpr (sizeof(T) == 4) {
+        if (m < width) {
+            const unsigned u = __builtin_bit_cast(unsigned, v);
+            const int src = ((int) __lane_id() ^ m) << 2;
+            const unsigned r = __builtin_amdgcn_ds_bpermute(src, u);
+            return __builtin_bit_cast(T, r);
+        }
+        return v;   // CUDA's rule: a lane whose partner is outside its width group keeps its own value
+    } else {
+        return __shfl_xor(v, m, width);
+    }
+}
 #define __shfl_sync(mask, var, lane, ...) __shfl(var, lane, STRATA_SHFL_W(__VA_ARGS__))
 #define __shfl_up_sync(mask, var, delta, ...) __shfl_up(var, delta, STRATA_SHFL_W(__VA_ARGS__))
 #define __shfl_down_sync(mask, var, delta, ...) __shfl_down(var, delta, STRATA_SHFL_W(__VA_ARGS__))
-#define __shfl_xor_sync(mask, var, lanemask, ...) __shfl_xor(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
+#define __shfl_xor_sync(mask, var, lanemask, ...) strata_shfl_xor_w(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
 // STRATA_SHFL_W() -> 32, STRATA_SHFL_W(w) -> w
 #define STRATA_SHFL_W(...) STRATA_SHFL_W_I(dummy, ##__VA_ARGS__, STRATA_SHFL_W_GIVEN, STRATA_SHFL_W_DEFAULT)(__VA_ARGS__)
 #define STRATA_SHFL_W_I(d, a, b, ...) b

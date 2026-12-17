@@ -6498,7 +6498,7 @@ __device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1*
     }
 #if defined(__HIPCC__)
 #pragma unroll
-    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+    for (int o = 32; o > 0; o >>= 1) s += strata_shfl_xor_w(s, o, 64);
 #else
     __trap();   // a 64-lane wavefront: mode 1 is gfx906's only
 #endif
