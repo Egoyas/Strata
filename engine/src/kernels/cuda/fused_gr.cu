@@ -2240,34 +2240,43 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
 // is 8 wavefronts = 8 rows of one K-slice of 2048 (the slice of every token's xn staged in LDS once), 41 x 5
 // blocks, and a second kernel adds the 5 slice sums in a fixed order and runs the epilogue.  A token's result does
 // not depend on how many tokens share the window (each column is reduced on its own).
-constexpr int GS_SL = 2048;                   // K per slice
-constexpr int GS_S = D / GS_SL;               // 5 slices
+constexpr int GS_SL_DEFAULT = 2048;           // K per slice (the existing STRATA_GR_SPLIT=1 path)
+constexpr int GS_SL_1024 = 1024;              // opt-in STRATA_GR_SPLIT_SL=1024: half LDS, twice the grid.y
+constexpr int GS_S_MAX = D / GS_SL_1024;      // the largest slice count either variant writes
 constexpr int GS_ROWS = LR + HC;              // 324: the down rows, then the inject rows
 constexpr int GS_WAVES = 8;
-static_assert(D % GS_SL == 0 && GS_SL == 64 * 8 * 4, "a lane takes 4 chunks of 8 per slice");
+template <int SL>
+struct GrSlice {
+    static constexpr int S = D / SL;          // 4 (2048) or 8 (1024) for q4_lite; 5 / 10 for Flash-Next
+    static constexpr int CH = SL / (64 * 8);  // chunks of 8 per lane: 4 or 2
+    static_assert(D % SL == 0 && SL == 64 * 8 * CH, "a lane takes CH chunks of 8 per slice");
+};
+static_assert(D % GS_SL_1024 == 0 && D % GS_SL_DEFAULT == 0, "the down K slices must divide D");
 // the slice sums: a module-scope device array is per device by construction, and needs no allocation during a
 // graph capture
-__device__ float g_gr_part[GS_S * kFusedGrMaxT * GS_ROWS];
+__device__ float g_gr_part[GS_S_MAX * kFusedGrMaxT * GS_ROWS];
+template <int SL>
 __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m) {
+    constexpr int CH = GrSlice<SL>::CH;
     float* part = g_gr_part;
-    extern __shared__ __align__(16) float tile[];   // [T][GS_SL]
+    extern __shared__ __align__(16) float tile[];   // [T][SL]
     const int t = threadIdx.x, lane = t & 63, wave = t >> 6;
     const int T = m.T, sl = blockIdx.y;
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
     const int row = inject_block ? wave : blockIdx.x * GS_WAVES + wave;
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || wave >= HC));
     const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
-    const uint4* w4 = reinterpret_cast<const uint4*>(wrow) + sl * (GS_SL / 8);
-    uint4 wv[4];
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow) + sl * (SL / 8);
+    uint4 wv[CH];
     if (active) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) wv[q] = __ldg(w4 + lane + 64 * q);
+        for (int q = 0; q < CH; ++q) wv[q] = __ldg(w4 + lane + 64 * q);
     }
     const float4* src4 = reinterpret_cast<const float4*>(m.xn);
     float4* tile4 = reinterpret_cast<float4*>(tile);
-    for (int i = t; i < T * (GS_SL / 4); i += GS_WAVES * 64) {
-        const int k = i / (GS_SL / 4), off = i - k * (GS_SL / 4);
-        tile4[i] = src4[((size_t) k * D + (size_t) sl * GS_SL) / 4 + off];
+    for (int i = t; i < T * (SL / 4); i += GS_WAVES * 64) {
+        const int k = i / (SL / 4), off = i - k * (SL / 4);
+        tile4[i] = src4[((size_t) k * D + (size_t) sl * SL) / 4 + off];
     }
     __syncthreads();
     if (!active) return;
@@ -2275,11 +2284,11 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
 #pragma unroll
     for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
+    for (int q = 0; q < CH; ++q) {
         const int j = lane + 64 * q;
 #pragma unroll
         for (int k = 0; k < kFusedGrMaxT; ++k)
-            if (k < T) acc[k] += dot8(wv[q], tile + k * GS_SL + j * 8);
+            if (k < T) acc[k] += dot8(wv[q], tile + k * SL + j * 8);
     }
 #pragma unroll
     for (int k = 0; k < kFusedGrMaxT; ++k) {
@@ -2290,7 +2299,9 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
         if (lane == 0) part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + (inject_block ? LR + row : row)] = v;
     }
 }
+template <int SL>
 __global__ void gr_down_finish_kernel(GrMulti m) {
+    constexpr int S = GrSlice<SL>::S;
     const float* part = g_gr_part;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int k = i / GS_ROWS, r = i - k * GS_ROWS;
@@ -2299,7 +2310,7 @@ __global__ void gr_down_finish_kernel(GrMulti m) {
     if (inject && m.a[0].w_inject == nullptr) return;
     float s = 0.0f;
 #pragma unroll
-    for (int sl = 0; sl < GS_S; ++sl) s += part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + r];
+    for (int sl = 0; sl < S; ++sl) s += part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + r];
     if (inject) {
         m.a[k].inject_out[r - LR] = s;
     } else {
@@ -6695,9 +6706,21 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);
         else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
-        gr_down_split_kernel<<<dim3(DOWN_BLOCKS + 1, GS_S), GS_WAVES * 64, (size_t) n_tok * GS_SL * sizeof(float), st>>>(
-            m);
-        gr_down_finish_kernel<<<(unsigned) ((n_tok * GS_ROWS + 255) / 256), 256, 0, st>>>(m);
+        // SL=1024 is a separate opt-in under STRATA_GR_SPLIT=1 (STRATA_GR_SPLIT_SL=1024): half the LDS tile and
+        // twice the grid.y.  It changes the slice count (and so the K summation order) - off by default.
+        static const bool split_sl_1024 = [] {
+            const char* v = std::getenv("STRATA_GR_SPLIT_SL");
+            return v && std::string(v) == "1024";
+        }();
+        if (split_sl_1024) {
+            gr_down_split_kernel<GS_SL_1024><<<dim3(DOWN_BLOCKS + 1, GrSlice<GS_SL_1024>::S), GS_WAVES * 64,
+                (size_t) n_tok * GS_SL_1024 * sizeof(float), st>>>(m);
+            gr_down_finish_kernel<GS_SL_1024><<<(unsigned) ((n_tok * GS_ROWS + 255) / 256), 256, 0, st>>>(m);
+        } else {
+            gr_down_split_kernel<GS_SL_DEFAULT><<<dim3(DOWN_BLOCKS + 1, GrSlice<GS_SL_DEFAULT>::S), GS_WAVES * 64,
+                (size_t) n_tok * GS_SL_DEFAULT * sizeof(float), st>>>(m);
+            gr_down_finish_kernel<GS_SL_DEFAULT><<<(unsigned) ((n_tok * GS_ROWS + 255) / 256), 256, 0, st>>>(m);
+        }
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
         if (fast) gr_up_fast_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
         else gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
