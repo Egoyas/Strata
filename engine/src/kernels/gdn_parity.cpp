@@ -95,7 +95,7 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
     return d / (m > 1e-30 ? m : 1e-30);
 }
 
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 // Deferred state is compared after every output and every explicit flush. Capture the step pair once and replay it,
 // so the test exercises device-resident counters rather than a host-selected phase.
 int deferred_parity() {
@@ -243,7 +243,7 @@ int bench_deferred() {
     return 0;
 }
 
-#endif  // !STRATA_USE_HIP
+#endif  // !STRATA_USE_HIP && !STRATA_HIP_GFX906
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
         else if (std::string(argv[i]) == "--bench") do_bench = true;
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         else if (std::string(argv[i]) == "--deferred-parity") return deferred_parity();
         else if (std::string(argv[i]) == "--bench-deferred") return bench_deferred();
 #endif
