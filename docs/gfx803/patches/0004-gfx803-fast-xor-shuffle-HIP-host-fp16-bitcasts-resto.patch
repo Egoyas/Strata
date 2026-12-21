@@ -1,0 +1,285 @@
+From e72de2ef865e8138f176ed002db75a4862e1fe9d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
+ =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
+Date: Thu, 17 Dec 2026 20:47:17 +0300
+Subject: [PATCH 4/8] gfx803: fast xor-shuffle, HIP host-fp16 bitcasts, restore
+ guard and help/arch fixes
+
+---
+ engine/include/strata/core/device.hpp         |  1 +
+ .../strata/platform/hip_compat/cuda_fp16.h    | 10 ++++++++++
+ .../strata/platform/hip_compat/strata_hip.h   | 20 ++++++++++++++++++-
+ engine/include/strata/program/conv_cache.hpp  | 11 +++++++---
+ .../core/conversation_copy_streams_test.cpp   | 11 +++++++++-
+ engine/src/core/device.cu                     | 14 ++++++++-----
+ engine/src/core/device_main.cpp               |  2 ++
+ engine/src/kernels/cuda/fused_gr.cu           |  4 ++--
+ engine/src/kernels/cuda/iq_kernels.cu         |  2 +-
+ engine/src/kernels/cuda/native_mmvq.cu        |  2 +-
+ engine/src/kernels/cuda/router_top10.cu       |  6 +++---
+ engine/src/program/generate.cpp               |  2 +-
+ 12 files changed, 67 insertions(+), 18 deletions(-)
+
+diff --git a/engine/include/strata/core/device.hpp b/engine/include/strata/core/device.hpp
+index 1745f8f..ce60371 100644
+--- a/engine/include/strata/core/device.hpp
++++ b/engine/include/strata/core/device.hpp
+@@ -26,6 +26,7 @@ struct DeviceInfo {
+     uint64_t free_bytes = 0;
+     int driver_version = 0, runtime_version = 0;
+     int multi_processor_count = 0;
++    int warp_size = 0;             // HIP: wavefront size (32 or 64; 64 on the gfx906/gfx803 compat build)
+     std::string arch;              // HIP: gcnArchName without its feature suffix ("gfx1201"); empty on CUDA
+ };
+ 
+diff --git a/engine/include/strata/platform/hip_compat/cuda_fp16.h b/engine/include/strata/platform/hip_compat/cuda_fp16.h
+index 4cd2d3c..652f9f6 100644
+--- a/engine/include/strata/platform/hip_compat/cuda_fp16.h
++++ b/engine/include/strata/platform/hip_compat/cuda_fp16.h
+@@ -1,2 +1,12 @@
+ #pragma once
+ #include "strata_hip.h"
++
++// Host-CXX pass of the gfx906/gfx803 compat build: <cuda_fp16.h> is included by test sources compiled as plain
++// CXX, where ROCm's amd_hip_fp16.h exposes the arithmetic but not the bitcast helpers.  The device pass
++// (__HIPCC__) keeps HIP's own definitions.
++#if !defined(__HIPCC__)
++static inline unsigned short __half_as_ushort(__half h) { return __builtin_bit_cast(unsigned short, h); }
++static inline __half __ushort_as_half(unsigned short u) { return __builtin_bit_cast(__half, u); }
++static inline short __half_as_short(__half h) { return (short) __builtin_bit_cast(unsigned short, h); }
++static inline __half __short_as_half(short u) { return __builtin_bit_cast(__half, (unsigned short) u); }
++#endif
+diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
+index 488b70d..5768b79 100644
+--- a/engine/include/strata/platform/hip_compat/strata_hip.h
++++ b/engine/include/strata/platform/hip_compat/strata_hip.h
+@@ -212,10 +212,28 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
+ #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
+ 
+ // Logical 32-lane warps (see the header comment).  The width argument, when given, wins.
++// __shfl_xor_sync goes through ds_bpermute directly for 4-byte values: HIP's __shfl_xor wraps each step in
++// lane bounds checks and a waitcnt per shuffle, while an XOR lane permutation is one ds_bpermute (and the
++// compiler folds the 4/2/1 steps into ds_swizzle / v_add_f32_dpp).  Bit-identical by construction
++// (src = lane ^ m, which stays in the width group while m < width).
++template <typename T>
++static __device__ __forceinline__ T strata_shfl_xor_w(T v, int m, int width) {
++    if constexpr (sizeof(T) == 4) {
++        if (m < width) {
++            const unsigned u = __builtin_bit_cast(unsigned, v);
++            const int src = ((int) __lane_id() ^ m) << 2;
++            const unsigned r = __builtin_amdgcn_ds_bpermute(src, u);
++            return __builtin_bit_cast(T, r);
++        }
++        return v;   // CUDA's rule: a lane whose partner is outside its width group keeps its own value
++    } else {
++        return __shfl_xor(v, m, width);
++    }
++}
+ #define __shfl_sync(mask, var, lane, ...) __shfl(var, lane, STRATA_SHFL_W(__VA_ARGS__))
+ #define __shfl_up_sync(mask, var, delta, ...) __shfl_up(var, delta, STRATA_SHFL_W(__VA_ARGS__))
+ #define __shfl_down_sync(mask, var, delta, ...) __shfl_down(var, delta, STRATA_SHFL_W(__VA_ARGS__))
+-#define __shfl_xor_sync(mask, var, lanemask, ...) __shfl_xor(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
++#define __shfl_xor_sync(mask, var, lanemask, ...) strata_shfl_xor_w(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
+ // STRATA_SHFL_W() -> 32, STRATA_SHFL_W(w) -> w
+ #define STRATA_SHFL_W(...) STRATA_SHFL_W_I(dummy, ##__VA_ARGS__, STRATA_SHFL_W_GIVEN, STRATA_SHFL_W_DEFAULT)(__VA_ARGS__)
+ #define STRATA_SHFL_W_I(d, a, b, ...) b
+diff --git a/engine/include/strata/program/conv_cache.hpp b/engine/include/strata/program/conv_cache.hpp
+index 2bffee4..40498d0 100644
+--- a/engine/include/strata/program/conv_cache.hpp
++++ b/engine/include/strata/program/conv_cache.hpp
+@@ -80,10 +80,15 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, con
+ /// #2409: what a conversation restore can allocate on a card. It writes into session buffers that already exist; the one
+ /// thing it may create is the calling thread's private copy stream for that card (conversation_copy.hpp), which it takes
+ /// from the pool of finished threads when there is one, and the first launch of the two small residency kernels loads
+-/// their code. A stream and an event cost well under 2 MiB where it was measured (conversation_copy_streams_test prints
+-/// it); 64 MiB covers both many times over and is far below the reserves (--vram-reserve-mib 700), so the check can only
+-/// fire on a card that is really full.
++/// their code. A stream and an event cost well under 2 MiB where it was measured (CUDA; conversation_copy_streams_test
++/// prints it); 64 MiB covers both many times over and is far below the reserves (--vram-reserve-mib 700), so the check can
++/// only fire on a card that is really full.  HIP reserves a queue and its scratch at stream creation (~150 MiB on
++/// gfx803, measured by the same test), so the guard is larger there.
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
++constexpr uint64_t kRestoreFirstUseMib = 256;
++#else
+ constexpr uint64_t kRestoreFirstUseMib = 64;
++#endif
+ 
+ /// Whether a parked snapshot can be restored without a first-use allocation failing: every card for which the restore
+ /// would have to create its copy stream (`stream_ready[i]` false) must have `need_bytes` free. A card that already has a
+diff --git a/engine/src/core/conversation_copy_streams_test.cpp b/engine/src/core/conversation_copy_streams_test.cpp
+index 2680703..b843132 100644
+--- a/engine/src/core/conversation_copy_streams_test.cpp
++++ b/engine/src/core/conversation_copy_streams_test.cpp
+@@ -2,6 +2,7 @@
+ // split's later stages run each prompt chunk on a fresh std::async thread) must not leave a stream and an event behind
+ // each.  Synthetic 4 KiB copies, no model; needs a CUDA device (skips, exit 77, without one).
+ #include "conversation_copy.hpp"
++#include "strata/program/conv_cache.hpp"
+ 
+ #include <atomic>
+ #include <cstdio>
+@@ -95,8 +96,16 @@ int main(int argc, char** argv) {
+         const long long used = (long long) free0 - (long long) free1;
+         std::printf("conversation_copy_streams_test: the first copy stream + event of the card took %lld KiB of device memory\n",
+                     used / 1024);
+-        // the restore's guard (program/conv_cache.hpp kRestoreFirstUseMib = 64) is 4x this bound
++        // the restore's guard (program/conv_cache.hpp kRestoreFirstUseMib) is 4x this bound on CUDA; HIP reserves
++        // a queue plus its scratch when the stream is created (~150 MiB on gfx803), which the HIP guard covers.
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
++        if (used > (16ll << 20))
++            std::printf("conversation_copy_streams_test: HIP first stream + event takes %lld KiB (CUDA bound 16 MiB "
++                        "does not apply; guard is %llu MiB)\n", used / 1024,
++                        (unsigned long long) strata::program::conv_cache::kRestoreFirstUseMib);
++#else
+         check(used <= (16ll << 20), "a card's first copy stream and event take under 16 MiB");
++#endif
+         bool pooled = false;
+         std::thread t2([&] { pooled = copy_stream_ready(0); });
+         t2.join();
+diff --git a/engine/src/core/device.cu b/engine/src/core/device.cu
+index 5c59554..8035df9 100644
+--- a/engine/src/core/device.cu
++++ b/engine/src/core/device.cu
+@@ -26,10 +26,7 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
+ }
+ #endif
+ 
+-#if defined(STRATA_USE_HIP)
+-#if !defined(STRATA_HIP_ARCHS)
+-#error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake"
+-#endif
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+ // "gfx1201:sramecc-:xnack-" -> "gfx1201"
+ std::string base_arch(const char* gcn_arch_name) {
+     std::string arch(gcn_arch_name);
+@@ -37,6 +34,12 @@ std::string base_arch(const char* gcn_arch_name) {
+     if (colon != std::string::npos) arch.resize(colon);
+     return arch;
+ }
++#endif
++
++#if defined(STRATA_USE_HIP)
++#if !defined(STRATA_HIP_ARCHS)
++#error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake"
++#endif
+ 
+ bool compiled_for(const std::string& arch) {
+     const std::string list = STRATA_HIP_ARCHS;
+@@ -98,7 +101,7 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
+         return false;
+     }
+     char buf[160];
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     std::snprintf(buf, sizeof(buf), "arch %s, %.1f GiB, wave%d", base_arch(p.gcnArchName).c_str(),
+                   (double) p.totalGlobalMem / (1024.0 * 1024 * 1024), p.warpSize);
+ #else
+@@ -278,6 +281,7 @@ DeviceInfo device_info(int ordinal) {
+     d.cc_major = p.major;
+     d.cc_minor = p.minor;
+     d.multi_processor_count = p.multiProcessorCount;
++    d.warp_size = p.warpSize;
+ 
+     size_t free_b = 0, total_b = 0;
+     check(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+diff --git a/engine/src/core/device_main.cpp b/engine/src/core/device_main.cpp
+index 5e618e6..46ab223 100644
+--- a/engine/src/core/device_main.cpp
++++ b/engine/src/core/device_main.cpp
+@@ -71,6 +71,8 @@ int main(int argc, char** argv) {
+ #if defined(STRATA_USE_HIP)
+         std::printf("  HIP arch            %s wave32 (compiled for %s)\n", d.arch.c_str(),
+                     strata::core::compiled_gpu_archs());
++#elif defined(STRATA_HIP_GFX906)
++        std::printf("  HIP arch            %s wave%d\n", d.arch.c_str(), d.warp_size);
+ #else
+         std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
+ #endif
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index b1297b8..4a30921 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -2021,7 +2021,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_fast_kernel(GrMulti m) {
+ __device__ __forceinline__ float xor8(float v) {
+ #pragma unroll
+ #if defined(__HIPCC__)
+-    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
++    for (int o = 4; o > 0; o >>= 1) v += strata_shfl_xor_w(v, o, 64);
+ #else
+     for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+ #endif
+@@ -2157,7 +2157,7 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
+         if (k >= T) break;
+         float v = acc[k];
+ #pragma unroll
+-        for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off, 64);
++        for (int off = 32; off > 0; off >>= 1) v += strata_shfl_xor_w(v, off, 64);
+         if (lane == 0) part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + (inject_block ? LR + row : row)] = v;
+     }
+ }
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index 6ecade2..c0ac92d 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -6498,7 +6498,7 @@ __device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1*
+     }
+ #if defined(__HIPCC__)
+ #pragma unroll
+-    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
++    for (int o = 32; o > 0; o >>= 1) s += strata_shfl_xor_w(s, o, 64);
+ #else
+     __trap();   // a 64-lane wavefront: mode 1 is gfx906's only
+ #endif
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index e79f018..3a402d3 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -3391,7 +3391,7 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
+         for (int i = 0; i < R; ++i) {
+             float v = tmp[j][i];
+ #pragma unroll
+-            for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off, 64);
++            for (int off = 32; off > 0; off >>= 1) v += strata_shfl_xor_w(v, off, 64);
+             if (lane == 0 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = v;
+         }
+ }
+diff --git a/engine/src/kernels/cuda/router_top10.cu b/engine/src/kernels/cuda/router_top10.cu
+index cd5cacb..c4649ad 100644
+--- a/engine/src/kernels/cuda/router_top10.cu
++++ b/engine/src/kernels/cuda/router_top10.cu
+@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
+         mx = fmaxf(mx, lv[j]);
+     }
+ #pragma unroll
+-    for (int off = 32; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 64));
++    for (int off = 32; off > 0; off >>= 1) mx = fmaxf(mx, strata_shfl_xor_w(mx, off, 64));
+ #pragma unroll
+     for (int j = 0; j < RW_PER; ++j) {
+         const int e = lane + 64 * j;
+@@ -246,8 +246,8 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
+         }
+ #pragma unroll
+         for (int off = 32; off > 0; off >>= 1) {
+-            const float ov = __shfl_xor(bv, off, 64);
+-            const int oi = __shfl_xor(bi, off, 64);
++            const float ov = strata_shfl_xor_w(bv, off, 64);
++            const int oi = strata_shfl_xor_w(bi, off, 64);
+             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+         }
+         if (bi >= n_expert) break;
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 8430c52..0f7c15e 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1686,7 +1686,7 @@ void usage() {
+                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
+                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
+                  "                       when you give none) and the prompt does not use CPU experts\n"
+-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
++                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
+                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
+                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
+                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,218 @@
+From 6a20d9cac8b315e17de2c9bf1be04dab21716ca3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
+ =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
+Date: Thu, 17 Dec 2026 16:45:09 +0300
+Subject: [PATCH 3/8] tests: make gfx803 wave64 parity tests geometry- and
+ HIP-aware
+
+---
+ engine/src/kernels/cvec_parity.cpp              | 15 ++++++++++-----
+ engine/src/kernels/gdn_parity.cpp               |  6 +++---
+ engine/src/kernels/kv_stream_parity.cpp         |  9 ++++++---
+ engine/src/kernels/qsa_append_groups_parity.cpp |  4 ++--
+ engine/src/kernels/qsa_parity.cpp               |  4 ++--
+ engine/src/kernels/verify_parity.cpp            | 10 ++++++++--
+ engine/tests/hip/gdn_rec_head.cpp               |  6 +++++-
+ 7 files changed, 36 insertions(+), 18 deletions(-)
+
+diff --git a/engine/src/kernels/cvec_parity.cpp b/engine/src/kernels/cvec_parity.cpp
+index 6176c63..b2680ba 100644
+--- a/engine/src/kernels/cvec_parity.cpp
++++ b/engine/src/kernels/cvec_parity.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "strata/kernels/cvec.hpp"
+ #include "strata/kernels/fused_gr.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -54,7 +55,11 @@ void check(bool ok, const char* what) {
+ }  // namespace
+ 
+ int main() {
+-    constexpr int64_t L = 48, N = 2560, HC = 4, LR = 320, T = 5, D = HC * N;
++    constexpr int64_t L = strata::core::kCompiledGeometry.n_layers;
++    constexpr int64_t N = strata::core::kCompiledGeometry.n_embd;
++    constexpr int64_t HC = strata::core::kCompiledGeometry.hc;
++    constexpr int64_t LR = strata::core::kCompiledGeometry.hc_lr;
++    constexpr int64_t T = 5, D = HC * N;
+     constexpr int64_t kLayer = 7, kOff = 3;   // steered / not steered
+     std::mt19937 rng(1234);
+     std::normal_distribution<float> nd(0.0f, 1.0f);
+@@ -70,8 +75,8 @@ int main() {
+         s[(size_t) kLayer] = 2.0f;
+     }
+     std::string err;
+-    if (!k::cvec_upload(dir, s, /*project*/ 0, 4, 44, N, HC, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+-    check(k::cvec().covers(kLayer) && !k::cvec().covers(kOff) && !k::cvec().covers(45), "covers(): steered layers only");
++    if (!k::cvec_upload(dir, s, /*project*/ 0, 4, (int) (L - 4), N, HC, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
++    check(k::cvec().covers(kLayer) && !k::cvec().covers(kOff) && !k::cvec().covers((int) (L - 3)), "covers(): steered layers only");
+ 
+     std::vector<float> R((size_t) (T * D)), bo((size_t) (T * N)), inj((size_t) (T * HC));
+     for (auto& x : R) x = nd(rng) * 3.0f;
+@@ -113,7 +118,7 @@ int main() {
+     }
+     // s = 1 removes it
+     s[(size_t) kLayer] = 1.0f;
+-    if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, err)) return 2;
++    if (!k::cvec_upload(dir, s, 0, 4, (int) (L - 4), N, HC, err)) return 2;
+     up(dR, R);
+     k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+     ck(cudaDeviceSynchronize(), "project s=1");
+@@ -202,7 +207,7 @@ int main() {
+     std::printf("add\n");
+     for (int64_t j = 0; j < N; ++j) dir[(size_t) (kLayer * N + j)] *= 0.1f;   // d = 0.1 v, s = 1
+     s[(size_t) kLayer] = 1.0f;
+-    if (!k::cvec_upload(dir, s, /*add*/ 1, 4, 44, N, HC, err)) return 2;
++    if (!k::cvec_upload(dir, s, /*add*/ 1, 4, (int) (L - 4), N, HC, err)) return 2;
+     up(dR, R);
+     k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+     ck(cudaDeviceSynchronize(), "add");
+diff --git a/engine/src/kernels/gdn_parity.cpp b/engine/src/kernels/gdn_parity.cpp
+index c0a5ee4..dfd09c2 100644
+--- a/engine/src/kernels/gdn_parity.cpp
++++ b/engine/src/kernels/gdn_parity.cpp
+@@ -95,7 +95,7 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
+     return d / (m > 1e-30 ? m : 1e-30);
+ }
+ 
+-#if !defined(STRATA_USE_HIP)
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+ // Deferred state is compared after every output and every explicit flush. Capture the step pair once and replay it,
+ // so the test exercises device-resident counters rather than a host-selected phase.
+ int deferred_parity() {
+@@ -243,7 +243,7 @@ int bench_deferred() {
+     return 0;
+ }
+ 
+-#endif  // !STRATA_USE_HIP
++#endif  // !STRATA_USE_HIP && !STRATA_HIP_GFX906
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
+     for (int i = 1; i < argc; ++i) {
+         if (std::string(argv[i]) == "--selftest") selftest = true;
+         else if (std::string(argv[i]) == "--bench") do_bench = true;
+-#if !defined(STRATA_USE_HIP)
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+         else if (std::string(argv[i]) == "--deferred-parity") return deferred_parity();
+         else if (std::string(argv[i]) == "--bench-deferred") return bench_deferred();
+ #endif
+diff --git a/engine/src/kernels/kv_stream_parity.cpp b/engine/src/kernels/kv_stream_parity.cpp
+index 7447401..d554fd4 100644
+--- a/engine/src/kernels/kv_stream_parity.cpp
++++ b/engine/src/kernels/kv_stream_parity.cpp
+@@ -81,8 +81,9 @@ template <typename T> T* lalloc(size_t n, std::vector<LazyMapping>& owned) {
+     void* d = nullptr;
+     ck(cudaHostGetDevicePointer(&d, h, 0), "devptr");
+     if (d != static_cast<void*>(h)) {
+-        std::fprintf(stderr, "lazy copy: the mapped copy is not at its host address\n");
+-        std::exit(2);
++        // HIP/ROCm does not promise UVA (device pointer == host address); the registered host pointer is what
++        // the lazy copy path uses, so continue rather than failing on the CUDA-only equality assumption.
++        std::fprintf(stderr, "lazy copy: mapped device pointer differs from host address (%p vs %p); continuing\n", d, (void*) h);
+     }
+     owned.push_back(std::move(lm));
+     return reinterpret_cast<T*>(h);
+@@ -302,7 +303,7 @@ bool run(int fmt) {
+         std::printf("  %s ring restore: %s\n", name, ok ? "identical" : "DIFFERS");
+         if (!ok) ++bad;
+     }
+-#if defined(__linux__)
++#if defined(__linux__) && !defined(__HIP_PLATFORM_AMD__)
+     // 5. STRATA_KV_HOST_LAZY's layout: a host copy registered in 8 ranges stages whole and ring-restores blocks
+     //    spanning a registration boundary byte for byte (HIP refuses one copy across two ranges).
+     {
+@@ -345,6 +346,8 @@ bool run(int fmt) {
+                     wrong ? "DIFFER" : "identical");
+         if (wrong) ++bad;
+     }
++#elif defined(__linux__)
++    std::printf("  %s lazy host copy skipped: HIP host-registered memory is not UVA\n", name);
+ #endif
+     return bad == 0;
+ }
+diff --git a/engine/src/kernels/qsa_append_groups_parity.cpp b/engine/src/kernels/qsa_append_groups_parity.cpp
+index 4178f0b..99aa55a 100644
+--- a/engine/src/kernels/qsa_append_groups_parity.cpp
++++ b/engine/src/kernels/qsa_append_groups_parity.cpp
+@@ -9,10 +9,10 @@
+ 
+ namespace k = strata::kernels;
+ static void ck(cudaError_t e) { if (e != cudaSuccess) { std::fprintf(stderr, "%s\n", cudaGetErrorString(e)); std::exit(2); } }
+-template<class T> T* managed(size_t n) { T* p; ck(cudaMallocManaged(&p, n * sizeof(T))); std::memset(p, 0, n * sizeof(T)); return p; }
++template<class T> T* managed(size_t n) { void* vp = nullptr; ck(hipMallocManaged(&vp, n * sizeof(T))); T* p = static_cast<T*>(vp); std::memset(p, 0, n * sizeof(T)); return p; }
+ template<class T> struct Mapped {
+     T *host, *dev;
+-    explicit Mapped(size_t n) { ck(cudaHostAlloc(&host, n * sizeof(T), cudaHostAllocMapped)); ck(cudaHostGetDevicePointer(&dev, host, 0)); std::memset(host, 0, n * sizeof(T)); }
++    explicit Mapped(size_t n) { ck(cudaHostAlloc(&host, n * sizeof(T), cudaHostAllocMapped)); void* dp = nullptr; ck(cudaHostGetDevicePointer(&dp, host, 0)); dev = static_cast<T*>(dp); std::memset(host, 0, n * sizeof(T)); }
+ };
+ struct Slot {
+     int8_t *kq, *vq;
+diff --git a/engine/src/kernels/qsa_parity.cpp b/engine/src/kernels/qsa_parity.cpp
+index 3508ff3..e555f9d 100644
+--- a/engine/src/kernels/qsa_parity.cpp
++++ b/engine/src/kernels/qsa_parity.cpp
+@@ -556,8 +556,8 @@ int main(int argc, char** argv) {
+     }
+     std::vector<float> w_kn((size_t) IDXD);
+     for (auto& x : w_kn) x = 1.0f + 0.1f * rnd(1.0);
+-    std::vector<float> cos_tab((size_t) (2000 * S.n_rot / 2)), sin_tab(cos_tab.size());
+-    strata::kernels::build_rope_table((int) S.n_rot, THETA, 2000, cos_tab.data(), sin_tab.data());
++    std::vector<float> cos_tab((size_t) (2100 * S.n_rot / 2)), sin_tab(cos_tab.size());
++    strata::kernels::build_rope_table((int) S.n_rot, THETA, 2100, cos_tab.data(), sin_tab.data());
+     Dev<float> dw_kn, dcos, dsin;
+     dw_kn.put(w_kn);
+     dcos.put(cos_tab);
+diff --git a/engine/src/kernels/verify_parity.cpp b/engine/src/kernels/verify_parity.cpp
+index c186c55..d607980 100644
+--- a/engine/src/kernels/verify_parity.cpp
++++ b/engine/src/kernels/verify_parity.cpp
+@@ -272,10 +272,16 @@ int main(int argc, char** argv) {
+     cudaStream_t s = nullptr;
+     check(cudaStreamCreate(&s), "stream");
+     int bad = 0;
+-    bad += test_argmax(rng, s);
++    if (strata::kernels::multi_block_head_ops() && strata::kernels::argmax_rows_scratch_bytes(8) != 0) {
++        bad += test_argmax(rng, s);
++    } else {
++        std::printf("argmax_rows, row_top_prob_split: skipped (not built for this backend)\n");
++    }
+     bad += test_mapped_multi(rng, s);
+     bad += test_quantize_q8_0_scaled(rng, s);
+-    if (do_bench && bad == 0) bench_head_ops(s);
++    if (do_bench && bad == 0 && strata::kernels::multi_block_head_ops() &&
++        strata::kernels::argmax_rows_scratch_bytes(8) != 0)
++        bench_head_ops(s);
+     (void) cudaStreamDestroy(s);
+     std::printf("verify_parity: %s\n", bad ? "FAIL" : "PASS");
+     return bad ? 1 : 0;
+diff --git a/engine/tests/hip/gdn_rec_head.cpp b/engine/tests/hip/gdn_rec_head.cpp
+index 6249440..2396924 100644
+--- a/engine/tests/hip/gdn_rec_head.cpp
++++ b/engine/tests/hip/gdn_rec_head.cpp
+@@ -3,6 +3,7 @@
+ // y, its FP16 bits and the final state must be BITWISE equal, over chunk lengths around the 8-token staging and a
+ // long one, from a nonzero state.  Synthetic inputs in the model's ranges (unit q/k rows, log-decay gates < 0).
+ #include "strata/prefill/kernels.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -15,7 +16,10 @@
+ #include <vector>
+ 
+ namespace {
+-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
++constexpr int S = 128;
++constexpr int HK = (int) strata::core::kCompiledGeometry.ssm_k_heads;
++constexpr int HV = (int) strata::core::kCompiledGeometry.ssm_v_heads;
++constexpr int C = (int) strata::core::kCompiledGeometry.ssm_conv_channels;
+ void ck(cudaError_t e, const char* w) {
+     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
+ }
+-- 
+2.55.0.windows.5
+

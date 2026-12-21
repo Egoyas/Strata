@@ -1,0 +1,242 @@
+From a34783467c83cec594c91ec45c8f087feb1a3d36 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
+ =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
+Date: Thu, 17 Dec 2026 22:40:19 +0300
+Subject: [PATCH 6/8] gfx803: batched wave reduction, opt-in mmvq prefetch and
+ GR_SL=1024
+
+---
+ engine/src/kernels/cuda/fused_gr.cu    | 57 +++++++++++++------
+ engine/src/kernels/cuda/native_mmvq.cu | 77 +++++++++++++++++++++-----
+ 2 files changed, 103 insertions(+), 31 deletions(-)
+
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index 4a30921..034a76f 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -2111,34 +2111,43 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
+ // is 8 wavefronts = 8 rows of one K-slice of 2048 (the slice of every token's xn staged in LDS once), 41 x 5
+ // blocks, and a second kernel adds the 5 slice sums in a fixed order and runs the epilogue.  A token's result does
+ // not depend on how many tokens share the window (each column is reduced on its own).
+-constexpr int GS_SL = 2048;                   // K per slice
+-constexpr int GS_S = D / GS_SL;               // 5 slices
++constexpr int GS_SL_DEFAULT = 2048;           // K per slice (the existing STRATA_GR_SPLIT=1 path)
++constexpr int GS_SL_1024 = 1024;              // opt-in STRATA_GR_SPLIT_SL=1024: half LDS, twice the grid.y
++constexpr int GS_S_MAX = D / GS_SL_1024;      // the largest slice count either variant writes
+ constexpr int GS_ROWS = LR + HC;              // 324: the down rows, then the inject rows
+ constexpr int GS_WAVES = 8;
+-static_assert(D % GS_SL == 0 && GS_SL == 64 * 8 * 4, "a lane takes 4 chunks of 8 per slice");
++template <int SL>
++struct GrSlice {
++    static constexpr int S = D / SL;          // 4 (2048) or 8 (1024) for q4_lite; 5 / 10 for Flash-Next
++    static constexpr int CH = SL / (64 * 8);  // chunks of 8 per lane: 4 or 2
++    static_assert(D % SL == 0 && SL == 64 * 8 * CH, "a lane takes CH chunks of 8 per slice");
++};
++static_assert(D % GS_SL_1024 == 0 && D % GS_SL_DEFAULT == 0, "the down K slices must divide D");
+ // the slice sums: a module-scope device array is per device by construction, and needs no allocation during a
+ // graph capture
+-__device__ float g_gr_part[GS_S * kFusedGrMaxT * GS_ROWS];
++__device__ float g_gr_part[GS_S_MAX * kFusedGrMaxT * GS_ROWS];
++template <int SL>
+ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m) {
++    constexpr int CH = GrSlice<SL>::CH;
+     float* part = g_gr_part;
+-    extern __shared__ __align__(16) float tile[];   // [T][GS_SL]
++    extern __shared__ __align__(16) float tile[];   // [T][SL]
+     const int t = threadIdx.x, lane = t & 63, wave = t >> 6;
+     const int T = m.T, sl = blockIdx.y;
+     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
+     const int row = inject_block ? wave : blockIdx.x * GS_WAVES + wave;
+     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || wave >= HC));
+     const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
+-    const uint4* w4 = reinterpret_cast<const uint4*>(wrow) + sl * (GS_SL / 8);
+-    uint4 wv[4];
++    const uint4* w4 = reinterpret_cast<const uint4*>(wrow) + sl * (SL / 8);
++    uint4 wv[CH];
+     if (active) {
+ #pragma unroll
+-        for (int q = 0; q < 4; ++q) wv[q] = __ldg(w4 + lane + 64 * q);
++        for (int q = 0; q < CH; ++q) wv[q] = __ldg(w4 + lane + 64 * q);
+     }
+     const float4* src4 = reinterpret_cast<const float4*>(m.xn);
+     float4* tile4 = reinterpret_cast<float4*>(tile);
+-    for (int i = t; i < T * (GS_SL / 4); i += GS_WAVES * 64) {
+-        const int k = i / (GS_SL / 4), off = i - k * (GS_SL / 4);
+-        tile4[i] = src4[((size_t) k * D + (size_t) sl * GS_SL) / 4 + off];
++    for (int i = t; i < T * (SL / 4); i += GS_WAVES * 64) {
++        const int k = i / (SL / 4), off = i - k * (SL / 4);
++        tile4[i] = src4[((size_t) k * D + (size_t) sl * SL) / 4 + off];
+     }
+     __syncthreads();
+     if (!active) return;
+@@ -2146,11 +2155,11 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
+ #pragma unroll
+     for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
+ #pragma unroll
+-    for (int q = 0; q < 4; ++q) {
++    for (int q = 0; q < CH; ++q) {
+         const int j = lane + 64 * q;
+ #pragma unroll
+         for (int k = 0; k < kFusedGrMaxT; ++k)
+-            if (k < T) acc[k] += dot8(wv[q], tile + k * GS_SL + j * 8);
++            if (k < T) acc[k] += dot8(wv[q], tile + k * SL + j * 8);
+     }
+ #pragma unroll
+     for (int k = 0; k < kFusedGrMaxT; ++k) {
+@@ -2161,7 +2170,9 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
+         if (lane == 0) part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + (inject_block ? LR + row : row)] = v;
+     }
+ }
++template <int SL>
+ __global__ void gr_down_finish_kernel(GrMulti m) {
++    constexpr int S = GrSlice<SL>::S;
+     const float* part = g_gr_part;
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     const int k = i / GS_ROWS, r = i - k * GS_ROWS;
+@@ -2170,7 +2181,7 @@ __global__ void gr_down_finish_kernel(GrMulti m) {
+     if (inject && m.a[0].w_inject == nullptr) return;
+     float s = 0.0f;
+ #pragma unroll
+-    for (int sl = 0; sl < GS_S; ++sl) s += part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + r];
++    for (int sl = 0; sl < S; ++sl) s += part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + r];
+     if (inject) {
+         m.a[k].inject_out[r - LR] = s;
+     } else {
+@@ -6199,9 +6210,21 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
+         if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);
+         else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
+         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+-        gr_down_split_kernel<<<dim3(DOWN_BLOCKS + 1, GS_S), GS_WAVES * 64, (size_t) n_tok * GS_SL * sizeof(float), st>>>(
+-            m);
+-        gr_down_finish_kernel<<<(unsigned) ((n_tok * GS_ROWS + 255) / 256), 256, 0, st>>>(m);
++        // SL=1024 is a separate opt-in under STRATA_GR_SPLIT=1 (STRATA_GR_SPLIT_SL=1024): half the LDS tile and
++        // twice the grid.y.  It changes the slice count (and so the K summation order) - off by default.
++        static const bool split_sl_1024 = [] {
++            const char* v = std::getenv("STRATA_GR_SPLIT_SL");
++            return v && std::string(v) == "1024";
++        }();
++        if (split_sl_1024) {
++            gr_down_split_kernel<GS_SL_1024><<<dim3(DOWN_BLOCKS + 1, GrSlice<GS_SL_1024>::S), GS_WAVES * 64,
++                (size_t) n_tok * GS_SL_1024 * sizeof(float), st>>>(m);
++            gr_down_finish_kernel<GS_SL_1024><<<(unsigned) ((n_tok * GS_ROWS + 255) / 256), 256, 0, st>>>(m);
++        } else {
++            gr_down_split_kernel<GS_SL_DEFAULT><<<dim3(DOWN_BLOCKS + 1, GrSlice<GS_SL_DEFAULT>::S), GS_WAVES * 64,
++                (size_t) n_tok * GS_SL_DEFAULT * sizeof(float), st>>>(m);
++            gr_down_finish_kernel<GS_SL_DEFAULT><<<(unsigned) ((n_tok * GS_ROWS + 255) / 256), 256, 0, st>>>(m);
++        }
+         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+         if (fast) gr_up_fast_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+         else gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index 3a402d3..862d841 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -3361,7 +3361,13 @@ void launch_check() {
+ // 2 KB row spent most of its time being launched and joined.  The SAME kernel serves every column count 1..8, so a
+ // column's sums do not depend on how many columns (verify tokens) ride along.  STRATA_MMVQ_WAVE=0: the CUDA layout.
+ bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
+-template<typename F, int NCOLS, int R>
++// P2b opt-in: prefetch the next K-block's weights into registers (bit-exact; default off for A/B, see
++// notes/decode-optimization.md).  Registers +3..5 may lower occupancy on the large head matrices.
++bool g_wave_pf = [] {
++    const char* v = std::getenv("STRATA_MMVQ_WAVE_PF");
++    return v && std::string(v) == "1";
++}();
++template<typename F, int NCOLS, int R, bool PF = false>
+ __launch_bounds__(256)
+ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                         float* __restrict__ y, int n_in, int n_out) {
+@@ -3374,26 +3380,68 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
+     const int x_stride = n_in / Q8K;
+     const int kqs = F::kqs(lane);
+     float tmp[NCOLS][R] = {};
+-    for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
+-        const int kby = kbx * F::KBY;
++    if constexpr (PF) {
++        // Prefetch w for the next K block while the current one is applied.  The accumulation order and the
++        // expression per (j, i) are identical to the non-prefetch loop below (bit-exact).
++        int kbx = lane / F::T;
++        typename F::W wcur[R], wnxt[R];
++        if (kbx < blocks_per_row) {
+ #pragma unroll
+-        for (int i = 0; i < R; ++i) {
+-            if (row0 + i < n_out) {
+-                const typename F::W wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
++            for (int i = 0; i < R; ++i)
++                if (row0 + i < n_out) wcur[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
++        }
++        for (; kbx < blocks_per_row; kbx += BPIW) {
++            const int kn = kbx + BPIW;
++            if (kn < blocks_per_row) {
++#pragma unroll
++                for (int i = 0; i < R; ++i)
++                    if (row0 + i < n_out) wnxt[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kn, kqs);
++            }
++            const int kby = kbx * F::KBY;
++#pragma unroll
++            for (int i = 0; i < R; ++i) {
++                if (row0 + i < n_out) {
++#pragma unroll
++                    for (int j = 0; j < NCOLS; ++j)
++                        tmp[j][i] += F::apply(wcur[i], x + std::size_t(j) * x_stride + kby, kqs);
++                }
++            }
++            if (kn < blocks_per_row) {
++#pragma unroll
++                for (int i = 0; i < R; ++i)
++                    if (row0 + i < n_out) wcur[i] = wnxt[i];
++            }
++        }
++    } else {
++        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
++            const int kby = kbx * F::KBY;
++#pragma unroll
++            for (int i = 0; i < R; ++i) {
++                if (row0 + i < n_out) {
++                    const typename F::W wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+ #pragma unroll
+-                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
++                    for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
++                }
+             }
+         }
+     }
++    // Batched XOR tree: one `off` step across all NCOLS x R accumulators, so the compiler schedules the
++    // ds_bpermute/ds_swizzle/dpp batch with shared waitcnt instead of one wait per value per step.  Each
++    // accumulator performs the same additions in the same order (bit-exact).
+ #pragma unroll
+-    for (int j = 0; j < NCOLS; ++j)
++    for (int off = 32; off > 0; off >>= 1)
+ #pragma unroll
+-        for (int i = 0; i < R; ++i) {
+-            float v = tmp[j][i];
++        for (int j = 0; j < NCOLS; ++j)
+ #pragma unroll
+-            for (int off = 32; off > 0; off >>= 1) v += strata_shfl_xor_w(v, off, 64);
+-            if (lane == 0 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = v;
+-        }
++            for (int i = 0; i < R; ++i)
++                tmp[j][i] += strata_shfl_xor_w(tmp[j][i], off, 64);
++    if (lane == 0) {
++#pragma unroll
++        for (int j = 0; j < NCOLS; ++j)
++#pragma unroll
++            for (int i = 0; i < R; ++i)
++                if (row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
++    }
+ }
+ template<typename F, int NCOLS>
+ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+@@ -3401,7 +3449,8 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in,
+     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+     constexpr int R = 1;
+     const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
+-    native_mmvq_wave_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
++    if (g_wave_pf) native_mmvq_wave_kernel<F, NCOLS, R, true><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
++    else native_mmvq_wave_kernel<F, NCOLS, R, false><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+ }
+ template<typename F>
+ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+-- 
+2.55.0.windows.5
+
