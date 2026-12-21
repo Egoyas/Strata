@@ -1,0 +1,115 @@
+# gfx803 (Polaris: RX 470/480/570/580/590): wave64 port, built from source
+
+This is a **community port**, not part of upstream Strata. It was built and measured on one machine:
+2x AMD RX 570 8 GB, 61 GB RAM, Intel i3-7100, Linux. The engine is 0.2.33. Upstream maintainers do
+not test gfx803; upstream's HIP backend refuses the card (`gfx803` is not in its architecture list,
+and the runtime rejects wave64). This branch carries the changes that make the wave64 gfx906 path
+compile and run on gfx803. RX 580 and the other Polaris cards share the architecture; only the RX 570
+was run. One of the two cards in the tested machine is experimental.
+
+If you have a supported RDNA card, use [AMD_HIP.md](AMD_HIP.md) instead. Polaris has no
+dot4/WMMA/packed-FP16 hardware, so expect modest speeds (see [Measurements](#measurements-2x-rx-570-61-gb-ram)).
+
+## What works
+
+| Model | Route | Notes |
+| --- | --- | --- |
+| Qwen4-35B-A3B UD-Q4_K_M | GGUF trunk40 + pack + PLE shard2, 2 GPUs + MTP | The tested route. Context up to 128K (131,072) measured. |
+| Qwen4-35B-A3B, `.strata` Compact v3 | Q4S on the main route, 128K | Parity 4/4 at 0 ULP (`q4s_parity`, `q4s_layout_cpu_test`). Decode is slower than GGUF; prefill is faster. |
+
+Everything below uses Qwen4-35B-A3B on that machine. Nothing else was run.
+
+## Build
+
+The build ran inside the community Docker image
+`ghcr.io/schaka/rocm-migraphx-ort-torch-builder:latest-gfx803` (ROCm 10.2 with gfx803 ROCm
+libraries; current AMD ROCm releases ship no gfx803). Run the container with
+`--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --ulimit memlock=-1`.
+Build inside the image, not on the host — the host has no gfx803 ROCm libraries.
+
+```sh
+cmake -S engine -B build-gfx803 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_HIP_GFX906=ON -DCMAKE_HIP_ARCHITECTURES=gfx803 -DGPU_TARGETS=gfx803 \
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON \
+  -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_TESTS=ON \
+  -DSTRATA_BUILD_INKLING=OFF -DSTRATA_BUILD_INKLING2=OFF -DSTRATA_BUILD_HY4=OFF \
+  -DSTRATA_BUILD_LING32=OFF -DSTRATA_BUILD_SPLIT=OFF
+cmake --build build-gfx803 --target strata strata-device -j2
+```
+
+The branch is pinned by the tag `gfx803-port`. Check it out and build from it. Helper scripts live in
+[docs/gfx803/scripts](gfx803/scripts) and a ready server config in [docs/gfx803/qwen4-gfx803.json](gfx803/qwen4-gfx803.json).
+
+## Prepare the model (GGUF, primary)
+
+Use **unsloth/Qwen4-35B-A3B-MTP-GGUF** UD-Q4_K_M (2 shards; shard 2 carries the PLE table):
+
+```sh
+python terminal/tools/qwen4_split_gguf.py --gguf ...-00001-of-00002.gguf --out trunk40.gguf
+python terminal/tools/iq_pack.py --gguf trunk40.gguf --out pack --compat-bf16
+python terminal/tools/mtp_qwen4_rt.py ...   # MTP runtime, optional but recommended
+```
+
+This was prepared once on the test machine and took about 10 minutes. A `.strata` Compact v3 pack is
+the alternative route (see the table above); the model's license is the one on its Hugging Face model card.
+
+## Run
+
+```sh
+terminal/serve/server.py --engine strata --config qwen4-gfx803.json
+```
+
+An example config is in [docs/gfx803/qwen4-gfx803.json](gfx803/qwen4-gfx803.json). The engine args it wraps:
+
+```sh
+--pack ... --native ... --native-dense-gguf ... --ple-gguf ... --expert-profile ... \
+--expert-cache auto --prefill 512 --max-context 131072 --kv int8 --vram-reserve-mib 512 \
+--pool-workers 1 --resident-budget-gib 16 --layer-split auto \
+--mtp <rt> --spec 3 --spec-min-p 0.5
+```
+
+Do **not** pass `--pipeline-windows` at 128K (see [Limits](#limits)). Scripts that wrap the Docker
+image are in [docs/gfx803/scripts](gfx803/scripts).
+
+## Measurements (2x RX 570, 61 GB RAM)
+
+Baseline: llama.cpp Vulkan on the same machine, same model — decode ~17 tok/s, prefill 55-57 tok/s.
+
+Strata, context 4K, 2 GPUs + MTP, `--pipeline-windows 2` + `STRATA_GR_SPLIT=1`: list 31 tok/s,
+prose 17.2-17.4 tok/s, short answers 23 tok/s, prefill 68-138 tok/s (prompt-length dependent).
+
+128K context (`--max-context 131072`, no `--pipeline-windows`):
+
+| Test | Result |
+| --- | --- |
+| 34,549-token prompt | read in 250.7 s = **137.8 tok/s** prefill |
+| 510 tokens generated | 17.1 s = **29.9 tok/s**, 338/340 drafts accepted |
+| Needle at 84,053 tokens | correct answer, prefill **132.6 tok/s** (633.8 s) |
+
+Soak, 30 minutes / 411 real chat requests: 0 errors, decode median 20.5 tok/s, prefill median 72.5 tok/s.
+
+`.strata` Compact v3 (Q4S), context 4K: prefill 108 tok/s against 68 for GGUF (about 1.6x faster);
+decode 14.1-19.5 tok/s (slower than GGUF).
+
+## Limits
+
+- `--pipeline-windows 2` stalls the pipelined verify window on long contexts (`verify: an earlier
+  window never finished on the GPU`, issue #267); the watchdog then restarts the engine. Keep it off
+  for 128K runs. It was part of the recommended 4K config above.
+- One 8 GB card: not tested at 128K; experts spill to the CPU pool.
+- Q4S: parity passes (`q4s_parity` 4/4 at 0 ULP, `q4s_layout_cpu_test`), but decode is slower than GGUF.
+- qwen35moe (Qwen3.6/Ornith): compiles only with `-DSTRATA_ENABLE_GFX906_QWEN35=ON`; at runtime it is
+  blocked by 1024-thread blocks (gfx803 allows at most 256 threads per workgroup).
+- No pictures: the local package has no `strata-vision`.
+
+## Troubleshooting
+
+- `libhipblas.so.3` not found: build and run inside the ROCm image, not on the host.
+- `HSA_OVERRIDE_GFX_VERSION` is not needed for gfx803 in the tested image.
+- The engine exits with 139 and leaves a ~19 GB core dump: run with `ulimit -c 0` or turn apport off.
+
+## Appendix: running under `strata launch` on a rig
+
+On the test machine the engine also ran under `strata launch` through a shape component (`q4_lite`)
+whose entry point is a wrapper script that does the `docker run`. That setup is specific to one local
+Control install and is not portable; the direct server path above is what this port is tested with.
