@@ -1,0 +1,200 @@
+From ef49de7363a3aa492f2aa93f576252ce0be76896 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
+ =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
+Date: Thu, 17 Dec 2026 11:50:57 +0300
+Subject: [PATCH 1/8] gfx803: initial wave64 compat build fixes
+
+---
+ engine/cmake/backends/hip.cmake               |  5 ++++
+ .../strata/platform/hip_compat/strata_hip.h   | 29 +++++++++++++++----
+ engine/src/core/session.cpp                   |  6 ++--
+ engine/src/core/verify.cpp                    |  4 +--
+ engine/src/prefill/gemm.cu                    |  2 ++
+ engine/src/prefill/kernels.cu                 |  4 +--
+ 6 files changed, 38 insertions(+), 12 deletions(-)
+
+diff --git a/engine/cmake/backends/hip.cmake b/engine/cmake/backends/hip.cmake
+index d3c0ca0..0eb4df3 100644
+--- a/engine/cmake/backends/hip.cmake
++++ b/engine/cmake/backends/hip.cmake
+@@ -15,6 +15,11 @@ macro(strata_hip_gfx906_toolchain)
+   target_link_libraries(CUDA::cudart INTERFACE hip::host)
+   target_compile_definitions(CUDA::cudart INTERFACE STRATA_HIP_GFX906=1 __HIP_PLATFORM_AMD__=1)
+   target_include_directories(CUDA::cudart BEFORE INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
++  # gfx803/gfx906 build: the compat runtime must be included before any project header, as in the wave32 HIP path
++  # (hip_backend.cmake): qsa.cu and kv_fp8.hpp use __forceinline__/uint8_t before their explicit <cuda_runtime.h>.
++  file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat/cuda_runtime.h" _strata_hip_force)
++  add_compile_options(
++    "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_strata_hip_force}>")
+   add_library(CUDA::cublas INTERFACE IMPORTED)
+   target_link_libraries(CUDA::cublas INTERFACE roc::hipblas CUDA::cudart)
+   set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
+diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
+index ee9b225..aea9b8a 100644
+--- a/engine/include/strata/platform/hip_compat/strata_hip.h
++++ b/engine/include/strata/platform/hip_compat/strata_hip.h
+@@ -27,6 +27,10 @@
+ #define cudaError_t hipError_t
+ #define cudaSuccess hipSuccess
+ #define cudaErrorNotReady hipErrorNotReady
++#define cudaErrorInvalidValue hipErrorInvalidValue
++#define cudaErrorUnknown hipErrorUnknown
++#define cudaErrorInvalidDevice hipErrorInvalidDevice
++#define cudaErrorNotSupported hipErrorNotSupported
+ #define cudaErrorMemoryAllocation hipErrorOutOfMemory
+ #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
+ #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
+@@ -45,6 +49,7 @@
+ #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
+ #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
+ #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
++#define cudaStreamCaptureMode hipStreamCaptureMode
+ #define cudaStreamCaptureStatus hipStreamCaptureStatus
+ #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
+ #define cudaStreamCaptureStatusActive hipStreamCaptureStatusActive
+@@ -69,6 +74,11 @@
+ // counterpart constant, so spell it out (the carveout attribute takes an int percentage).
+ #define cudaSharedmemCarveoutMaxShared 100
+ #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
++#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
++#define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
++#define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
++#define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
++#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
+ #define cudaDevAttrClockRate hipDeviceAttributeClockRate
+ #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
+ #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
+@@ -96,6 +106,11 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
+ #define cudaDeviceGetAttribute strata_device_get_attribute
+ #define cudaDeviceSynchronize hipDeviceSynchronize
+ #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
++#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
++#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
++#define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
++#define cudaGetSymbolAddress hipGetSymbolAddress
++#define cudaPointerGetAttributes hipPointerGetAttributes
+ #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
+ #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
+ #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
+@@ -112,6 +127,7 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
+ #define cudaMemcpy2DAsync hipMemcpy2DAsync
+ #define cudaMemset hipMemset
+ #define cudaMemsetAsync hipMemsetAsync
++#define cudaMemset2DAsync hipMemset2DAsync
+ // Mapped host memory is how the GPU and the CPU talk inside a running graph (the doorbells, the CPU experts'
+ // results, the verify flags): a kernel spins on a word the CPU writes, and the CPU on a word the kernel writes.
+ // On AMD that needs FINE-GRAINED (coherent) memory - coarse-grained host memory may sit in the GPU's L2 for the
+@@ -205,20 +221,23 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
+ #define STRATA_SHFL_W_I(d, a, b, ...) b
+ #define STRATA_SHFL_W_GIVEN(w) (w)
+ #define STRATA_SHFL_W_DEFAULT(...) 32
+-#define __all_sync(mask, pred) __all(pred)
+-#define __any_sync(mask, pred) __any(pred)
+-
+ static __device__ __forceinline__ unsigned int strata_ballot32(int pred) {
+     const unsigned long long b = __ballot(pred);
+     return (unsigned int) (b >> (__lane_id() & 32u));
+ }
+ #define __ballot_sync(mask, pred) strata_ballot32(pred)
++static __device__ __forceinline__ int strata_any32(int pred) { return strata_ballot32(pred) != 0; }
++static __device__ __forceinline__ int strata_all32(int pred) { return strata_ballot32(!pred) == 0; }
++#define __all_sync(mask, pred) strata_all32(pred)
++#define __any_sync(mask, pred) strata_any32(pred)
+ #define __activemask() ((unsigned int) (__ballot(1) >> (__lane_id() & 32u)))
+ 
+ static __device__ __forceinline__ void strata_syncwarp() {
+-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++    // gfx8/gfx9: fence "wavefront" and wave_barrier are no-ops in codegen; workgroup/local emits s_waitcnt lgkmcnt(0),
++    // which is what orders the LDS accesses of the logical 32-lane half-wave.
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+     __builtin_amdgcn_wave_barrier();
+-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+ }
+ #define __syncwarp(...) strata_syncwarp()
+ 
+diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
+index a88185f..b102355 100644
+--- a/engine/src/core/session.cpp
++++ b/engine/src/core/session.cpp
+@@ -198,7 +198,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
+ }
+ 
+ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::string& error) {
+-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
++#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     (void) g; (void) device; error = "deferred GDN is CUDA-only"; return false;
+ #else
+     if (gdn_defer) {
+@@ -241,7 +241,7 @@ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::st
+ }
+ 
+ void SessionState::flush_gdn_deferred_layer(int64_t ordinal, void* stream) const {
+-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+     if (!gdn_defer) return;
+     if (ordinal < gdn_ord0 || ordinal >= gdn_ord0 + gdn_defer_layers) {
+         std::fprintf(stderr, "deferred GDN: layer ordinal outside session\n"); std::abort();
+@@ -259,7 +259,7 @@ void SessionState::flush_gdn_deferred(void* stream) const {
+ }
+ 
+ bool SessionState::reset_gdn_deferred(void* stream) const {
+-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+     if (gdn_defer) return cudaMemset2DAsync(gdn_defer, sizeof(strata::kernels::GdnDeferredHead), 0, sizeof(int32_t),
+                                             (size_t)gdn_alloc * gdn_defer_heads, (cudaStream_t)stream) == cudaSuccess;
+ #else
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 536840f..b4ca455 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -2768,7 +2768,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                         gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
+                         ++gg.n;
+                     }
+-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
++#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                     bool deferred = batch_gdn_deferred_on() && keep_rows;
+                     for (int t = tb; deferred && t < te;) {
+                         const int first = t;
+@@ -6865,7 +6865,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+     std::fprintf(stderr, "strata verify: batch windows of up to %d sequences, run slot by slot in the Metal window\n", (int) slots.size());
+     return true;
+ #endif
+-#if !defined(STRATA_USE_HIP)
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+     if (batch_gdn_deferred_on()) {
+         for (size_t i = 0; i < slots.size(); ++i) {
+             for (size_t j = 0; j < i; ++j)
+diff --git a/engine/src/prefill/gemm.cu b/engine/src/prefill/gemm.cu
+index b1bb8ea..679fa41 100644
+--- a/engine/src/prefill/gemm.cu
++++ b/engine/src/prefill/gemm.cu
+@@ -2205,7 +2205,9 @@ bool Gemm::native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route,
+ bool Gemm::bf16_out(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K) {
+ #if defined(__HIPCC__)
+     if (T <= 0 || N <= 0 || K <= 0 || !X || !W || !Y_bf16 || f16_io_ || !strata::core::r9700_pf_fast()) return false;
++#if defined(STRATA_HIPBLASLT_AVAILABLE)
+     if (try_hipblaslt_bf16_out(hipblaslt_state_, X, W, Y_bf16, T, N, K, stream_)) return true;
++#endif
+     const float alpha = 1.0f, beta = 0.0f;
+     if (cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
+                      CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) K, &beta, Y_bf16, CUDA_R_16BF, (int) N,
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index aa84ec0..7cfad23 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -3028,8 +3028,8 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
+         } else {
+             // STRATA_GDN_NOY=1: nothing reads the FP32 result (403 MB per 16K chunk).  The FP16 value is what the
+             // compiler makes of hf(v) next to the store: v_fma_mixlo_f16, the product rounded to FP16 once
+-#if defined(__gfx900__)
+-            // gfx900 has no v_fma_mix (gfx906+): the FP32 product rounded to FP16, which may differ in the last bit
++#if defined(__gfx900__) || defined(__gfx803__) || defined(__GFX8__)
++            // gfx803/gfx900 have no v_fma_mix (gfx906+): the FP32 product rounded to FP16, which may differ in the last bit
+             y16[o16] = hf(bp * sg);
+ #else
+             unsigned r;
+-- 
+2.55.0.windows.5
+

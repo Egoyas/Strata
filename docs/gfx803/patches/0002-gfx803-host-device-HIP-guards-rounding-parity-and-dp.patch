@@ -1,0 +1,279 @@
+From 49fc773c56c0d0745b24a4d0132a1d7923233eb7 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
+ =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
+Date: Thu, 17 Dec 2026 16:45:09 +0300
+Subject: [PATCH 2/8] gfx803: host/device HIP guards, rounding parity and dp4a
+ ones specialization
+
+---
+ .../strata/core/adapt_coverage_rules.hpp       |  2 +-
+ engine/include/strata/core/q4_opt.hpp          |  6 +++---
+ .../strata/platform/hip_compat/strata_hip.h    | 18 +++++++++++++++---
+ engine/src/core/layer.cpp                      |  5 ++++-
+ engine/src/core/mtp.cpp                        |  8 ++++----
+ engine/src/core/native_head.cpp                |  2 +-
+ engine/src/core/remote_experts.cpp             |  2 +-
+ engine/src/core/verify.cpp                     | 10 +++++-----
+ engine/src/kernels/cuda/native_moe.cu          |  3 ++-
+ engine/src/prefill/kernels.cu                  | 13 +++++++++----
+ 10 files changed, 45 insertions(+), 24 deletions(-)
+
+diff --git a/engine/include/strata/core/adapt_coverage_rules.hpp b/engine/include/strata/core/adapt_coverage_rules.hpp
+index 020a990..3cb0663 100644
+--- a/engine/include/strata/core/adapt_coverage_rules.hpp
++++ b/engine/include/strata/core/adapt_coverage_rules.hpp
+@@ -19,7 +19,7 @@ constexpr double kAdaptMidCoverageHigh = 0.65;   ///< ...and upper bound of the
+ 
+ /// The build's default for the mid-coverage curve: on for CUDA, off for HIP (measured, see above).
+ constexpr bool adapt_mid_default_on() noexcept {
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     return false;
+ #else
+     return true;
+diff --git a/engine/include/strata/core/q4_opt.hpp b/engine/include/strata/core/q4_opt.hpp
+index bdeccdd..d798a71 100644
+--- a/engine/include/strata/core/q4_opt.hpp
++++ b/engine/include/strata/core/q4_opt.hpp
+@@ -14,7 +14,7 @@
+ 
+ #include <cstdlib>
+ 
+-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
++#if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+ #include "strata/core/rdna23_opt.hpp"
+ #include "strata/core/r9700_q4.hpp"
+ #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
+@@ -26,7 +26,7 @@ namespace strata::core {
+ 
+ #if defined(STRATA_Q4_OPT)
+ inline bool q4_opt_enabled() {
+-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
++#if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+     // The HIP q4_lite build defines STRATA_Q4_OPT only so the STRATA_RDNA23 cards (RX 7900 XT, RX 6700 XT) can take these paths: on HIP they are on
+     // only where rdna23_active() says so, and STRATA_Q4_OPT=0 switches them off there.  Every other AMD card runs what a build without the macro ran
+     // (0.1.75.1), whatever STRATA_Q4_OPT says; the compile-time-only sites (native_bf16.cu, verify_kernels.cu) ask this through their `fast` bits.
+@@ -56,7 +56,7 @@ constexpr bool q4_opt_enabled() { return false; }
+ /// not under STRATA_HALO_Q4_EXACT=1, and under STRATA_Q4_ARCH=1 not under STRATA_Q4_ARCH_EXACT=1 / STRATA_EXACT=1
+ #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
+ inline bool q4_opt_lossy() { return q4_opt_enabled() && !halo_q4_exact() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
+-#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
++#elif defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+ inline bool q4_opt_lossy() { return q4_opt_enabled() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
+ #else
+ inline bool q4_opt_lossy() { return q4_opt_enabled() && !(q4_arch_enabled() && q4_arch_exact()); }
+diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
+index aea9b8a..488b70d 100644
+--- a/engine/include/strata/platform/hip_compat/strata_hip.h
++++ b/engine/include/strata/platform/hip_compat/strata_hip.h
+@@ -255,9 +255,21 @@ static __device__ __forceinline__ int strata_dp4a(int a, int b, int c) {
+ #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__GFX11__) || defined(__GFX12__)
+     return __builtin_amdgcn_sdot4(a, b, c, false);
+ #else
+-    const int8_t* va = reinterpret_cast<const int8_t*>(&a);
+-    const int8_t* vb = reinterpret_cast<const int8_t*>(&b);
+-    return c + va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] + va[3] * vb[3];
++#if defined(__gfx803__) || defined(__GFX8__)
++    // dp4a(0x01010101, b, c) is just sum of signed bytes of b + c; v_sad_u8 does it in 3-4 VALU vs 8 (2.4x measured).
++    if (__builtin_constant_p(a) && a == 0x01010101) {
++        const uint32_t biased = (uint32_t) b ^ 0x80808080u;
++        const uint32_t s = (uint32_t) __builtin_amdgcn_sad_u8(0u, biased, 0u);
++        return (int) ((uint32_t) c + (s - 512u));
++    }
++#endif
++    // Unsigned wrap arithmetic avoids signed-overflow UB; matches modulo-2^32 semantics of __dp4a.
++    const uint32_t ua = (uint32_t) a, ub = (uint32_t) b;
++    const uint32_t p0 = (uint32_t) ((int32_t) (int8_t) (ua & 0xffu) * (int32_t) (int8_t) (ub & 0xffu));
++    const uint32_t p1 = (uint32_t) ((int32_t) (int8_t) ((ua >> 8) & 0xffu) * (int32_t) (int8_t) ((ub >> 8) & 0xffu));
++    const uint32_t p2 = (uint32_t) ((int32_t) (int8_t) ((ua >> 16) & 0xffu) * (int32_t) (int8_t) ((ub >> 16) & 0xffu));
++    const uint32_t p3 = (uint32_t) ((int32_t) (int8_t) (ua >> 24) * (int32_t) (int8_t) (ub >> 24));
++    return (int) ((p0 + p1 + p2 + p3) + (uint32_t) c);
+ #endif
+ }
+ static __device__ __forceinline__ unsigned int strata_dp4a(unsigned int a, unsigned int b, unsigned int c) {
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index 5726f7f..aaf230f 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -658,7 +658,10 @@ bool kv_host_lazy_env() {
+     static const bool on = [] {
+         const char* e = std::getenv("STRATA_KV_HOST_LAZY");
+         if (e == nullptr || e[0] != '1') return false;
+-#if defined(__linux__)
++#if defined(STRATA_HIP_GFX906)
++        std::fprintf(stderr, "strata: STRATA_KV_HOST_LAZY=1 is not supported on HIP (host-registered memory is not UVA); ignoring\n");
++        return false;
++#elif defined(__linux__)
+         return true;
+ #else
+         std::fprintf(stderr, "strata: STRATA_KV_HOST_LAZY=1 is supported on Linux only; ignoring\n");
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 844864f..46d5a3a 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -1596,7 +1596,7 @@ bool mtp_fuse_head_gr_on() {
+ }
+ 
+ bool mtp_head_mix_multi_on() {
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     static const bool on = [] {
+         const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in (=1); the gfx12 table sets it
+         if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
+@@ -1890,7 +1890,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+         // the shared expert only reads mixed_ / xq_ and writes shared_: a branch beside the router and the routed
+         // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
+         static const bool branch_on = [] {
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+             return false;
+ #else
+             const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
+@@ -2508,7 +2508,7 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
+ static bool prefill_per_group_sync() {
+     static const bool v = [] {
+         if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+         return true;
+ #else
+         return false;
+@@ -3523,7 +3523,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
+         const bool fuse_head_gr = mtp_fuse_head_gr_on() && strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr);
+         const bool head_mix_multi_on = mtp_head_mix_multi_on();
+         static const bool branch_on = [] {
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+             return false;
+ #else
+             const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
+diff --git a/engine/src/core/native_head.cpp b/engine/src/core/native_head.cpp
+index 33b0d20..2379536 100644
+--- a/engine/src/core/native_head.cpp
++++ b/engine/src/core/native_head.cpp
+@@ -155,7 +155,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
+         int dev0 = -1;
+         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
+         const bool ask_host = std::getenv("STRATA_HEAD_HOST") != nullptr;
+-#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
++#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)
+         const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
+         const char* np = std::getenv("STRATA_PEER_NO_P2P");
+         if (sp != nullptr && std::atoi(sp) != 0 && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+diff --git a/engine/src/core/remote_experts.cpp b/engine/src/core/remote_experts.cpp
+index 7d49b26..e44119a 100644
+--- a/engine/src/core/remote_experts.cpp
++++ b/engine/src/core/remote_experts.cpp
+@@ -83,7 +83,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
+     // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up
+     // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible
+     // before the device's context exists, so first thing; STRATA_REMOTE_SPIN=0 keeps the driver's default.
+-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)
+     const char* spin = std::getenv("STRATA_REMOTE_SPIN");
+     if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
+     cudaGetLastError();
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index b4ca455..1931511 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -494,7 +494,7 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit &&
+ bool sh_stream_on() {
+     static const bool on = [] {
+         if (const char* v = std::getenv("STRATA_SH_STREAM")) return v[0] != '0';
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+         return false;
+ #else
+         return true;
+@@ -514,7 +514,7 @@ bool sh_stream_on() {
+ int early_ple_flag_mode() {
+     static const int mode = [] {
+         if (const char* v = std::getenv("STRATA_VERIFY_EARLY_PLE_FLAG")) return std::atoi(v) < 0 ? 0 : std::min(2, std::atoi(v));
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+         return 2;
+ #else
+         return 0;
+@@ -529,7 +529,7 @@ int early_ple_flag_mode() {
+ // The head's hyper-connection read for the window's tokens in one launch set (CUDA; HIP: opt-in STRATA_HEAD_MIX_MULTI=1, which the
+ // gfx12 table sets; =0 keeps gr_read per token): bitwise the same sums.
+ bool head_mix_multi_enabled() {
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     static const bool on = [] {
+         const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
+         if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
+@@ -631,7 +631,7 @@ bool fuse_hits_on() {
+ }
+ 
+ bool one_token_self_commit() {
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     static const bool on = [] {
+         const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1), or STRATA_HALO_Q4=1 on gfx1151
+         if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
+@@ -2414,7 +2414,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
+         // forces it off / on
+         auto quant_in = [&](const float* x, int n_in) {
+-#if !defined(STRATA_USE_HIP)
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
+             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
+             if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
+diff --git a/engine/src/kernels/cuda/native_moe.cu b/engine/src/kernels/cuda/native_moe.cu
+index 81944d7..da1a1ba 100644
+--- a/engine/src/kernels/cuda/native_moe.cu
++++ b/engine/src/kernels/cuda/native_moe.cu
+@@ -63,7 +63,8 @@ __global__ void combine(const float* parts_, const float* weights_,
+     for (int expert = 1; expert < k; ++expert) {
+         float p = parts[int64_t(expert) * n_embd + col];
+         if (ZADD) p = 0.0f + p;
+-        sum += p * weights[expert];
++        // documented contract: first product rounded, then one FMA per expert in order (matches combine_k_vec4 / host replay)
++        sum = fmaf(p, weights[expert], sum);
+     }
+     if constexpr (GATED) {
+         // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index 7cfad23..24b1151 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -3001,6 +3001,13 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
+ // gdn_out_norm_kernel's body over a grid-stride walk of the (token, head) rows: the old kernel launched a 128-thread
+ // block per row (T * 48 blocks; ~45 GB/s on the 8060S).  The same code per row (the same compiled arithmetic: a wave
+ // per row with four values per lane rounded differently in its first xor step).
++// Explicit first-step FMA contract shared by both norm kernels (gfx803 otherwise contracts one and not the other).
++__device__ __forceinline__ float gdn_sum_sq_w32(float oc) {
++    float sp = __fmaf_rn(oc, oc, __shfl_xor_sync(0xffffffffu, __fmul_rn(oc, oc), 16));
++#pragma unroll
++    for (int o = 8; o > 0; o >>= 1) sp = __fadd_rn(sp, __shfl_xor_sync(0xffffffffu, sp, o));
++    return sp;
++}
+ template <bool WY>
+ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
+                                                               float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
+@@ -3012,9 +3019,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
+         const float oc = y[at];
+         // (warp_sum as the compiler built it: the first xor step adds the partner's rounded square to an unrounded own
+         // one, an fma; spelled out so neither instance's contraction can differ)
+-        float sp = __fmaf_rn(oc, oc, __shfl_xor_sync(0xffffffffu, __fmul_rn(oc, oc), 16));
+-#pragma unroll
+-        for (int o = 8; o > 0; o >>= 1) sp = __fadd_rn(sp, __shfl_xor_sync(0xffffffffu, sp, o));
++        float sp = gdn_sum_sq_w32(oc);
+         __syncthreads();                               // the previous row's sums are read
+         if ((col & 31) == 0) wsum[col >> 5] = sp;
+         __syncthreads();
+@@ -3500,7 +3505,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
+     const int head = blockIdx.y, col = threadIdx.x;
+     const size_t at = (size_t) t * HV * S + (size_t) head * S + col;
+     const float oc = y[at];
+-    float sp = warp_sum(oc * oc);
++    float sp = gdn_sum_sq_w32(oc);
+     if ((col & 31) == 0) wsum[col >> 5] = sp;
+     __syncthreads();
+     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+-- 
+2.55.0.windows.5
+
