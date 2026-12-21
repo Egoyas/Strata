@@ -31,12 +31,17 @@ if [ ! -d "$MODELS_DIR/pack-UD-Q4_K_M" ]; then
     err "MODELS_DIR does not contain pack-UD-Q4_K_M/ - run prepare-qwen4-gguf.sh first (got: $MODELS_DIR)"
     exit 2
 fi
-if [ ! -f "$STRATA_SRC/$BUILD_DIR/strata" ]; then
+if [ ! -d "$STRATA_SRC/$BUILD_DIR" ] || [ ! -f "$STRATA_SRC/$BUILD_DIR/strata" ]; then
     err "$BUILD_DIR/strata is missing in STRATA_SRC - run build-in-image.sh first (got: $STRATA_SRC)"
     exit 2
 fi
+if [ ! -d "$MODELS_DIR/mtp-rt-blk40" ] && grep -q -- "--mtp" "$STRATA_SRC/docs/gfx803/qwen4-gfx803.json" 2>/dev/null; then
+    err "note: $MODELS_DIR has no mtp-rt-blk40/ but the config enables MTP."
+    err "Either remove the --mtp / --spec 3 / --spec-min-p 0.5 lines from the config (keep --spec 2),"
+    err "or prepare MTP first: python terminal/tools/qwen4_mtp_rt.py --gguf mtp-...gguf --out mtp-rt-blk40"
+fi
 
-exec docker run --rm -it \
+exec docker run --rm -i \
     --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --ulimit memlock=-1 \
     -v "$STRATA_SRC:/src" \
     -v "$MODELS_DIR:/models" \
