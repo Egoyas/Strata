@@ -47,7 +47,7 @@ Use **unsloth/Qwen4-35B-A3B-MTP-GGUF** UD-Q4_K_M (2 shards; shard 2 carries the 
 ```sh
 python terminal/tools/qwen4_split_gguf.py --gguf ...-00001-of-00002.gguf --out trunk40.gguf
 python terminal/tools/iq_pack.py --gguf trunk40.gguf --out pack --compat-bf16
-python terminal/tools/mtp_qwen4_rt.py ...   # MTP runtime, optional but recommended
+python terminal/tools/qwen4_mtp_rt.py ...  # MTP runtime, optional but recommended
 ```
 
 This was prepared once on the test machine and took about 10 minutes. A `.strata` Compact v3 pack is
@@ -83,13 +83,13 @@ prose 17.2-17.4 tok/s, short answers 23 tok/s, prefill 68-138 tok/s (prompt-leng
 | Test | Result |
 | --- | --- |
 | 34,549-token prompt | read in 250.7 s = **137.8 tok/s** prefill |
-| 510 tokens generated | 17.1 s = **29.9 tok/s**, 338/340 drafts accepted |
+| 510 tokens generated | 17.1 s = **29.9 tok/s**; the engine log recorded the MTP drafts (no aggregate count kept) |
 | Needle at 84,053 tokens | correct answer, prefill **132.6 tok/s** (633.8 s) |
 
 Soak, 30 minutes / 411 real chat requests: 0 errors, decode median 20.5 tok/s, prefill median 72.5 tok/s.
 
 `.strata` Compact v3 (Q4S), context 4K: prefill 108 tok/s against 68 for GGUF (about 1.6x faster);
-decode 14.1-19.5 tok/s (slower than GGUF).
+decode 18.5-19.5 tok/s on lists, 14.1-14.4 on prose and 9-10 on short answers (slower than GGUF).
 
 ## Limits
 
