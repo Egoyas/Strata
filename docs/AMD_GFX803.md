@@ -37,8 +37,13 @@ cmake -S engine -B build-gfx803 -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-gfx803 --target strata strata-device -j2
 ```
 
-The branch is pinned by the tag `gfx803-port`. Check it out and build from it. Helper scripts live in
+Clone the `gfx803` branch and build from it; the tag `gfx803-port` only marks the code-only state
+that the patch series below is generated from. Helper scripts live in
 [docs/gfx803/scripts](gfx803/scripts) and a ready server config in [docs/gfx803/qwen4-gfx803.json](gfx803/qwen4-gfx803.json).
+The eight code commits are also published as a patch series under
+[docs/gfx803/patches](gfx803/patches); apply them as a whole series with
+`git am docs/gfx803/patches/*.patch` — do not apply single files, 0006 and later depend on the
+earlier ones.
 
 ## Prepare the model (GGUF, primary)
 
@@ -47,8 +52,15 @@ Use **unsloth/Qwen4-35B-A3B-MTP-GGUF** UD-Q4_K_M (2 shards; shard 2 carries the 
 ```sh
 python terminal/tools/qwen4_split_gguf.py --gguf ...-00001-of-00002.gguf --out trunk40.gguf
 python terminal/tools/iq_pack.py --gguf trunk40.gguf --out pack --compat-bf16
-python terminal/tools/qwen4_mtp_rt.py ...  # MTP runtime, optional but recommended
+The MTP runtime is optional but recommended. Build it in two steps: download
+`mtp-Qwen4-35B-A3B-Q8_0.gguf` from unsloth/Qwen4-35B-A3B-MTP-GGUF, then
+
+```sh
+python terminal/tools/qwen4_mtp_rt.py --gguf mtp-Qwen4-35B-A3B-Q8_0.gguf --out /models/mtp-rt-blk40
 ```
+
+If you skip MTP, remove `--mtp`, `--spec 3` and `--spec-min-p 0.5` from the config's args and keep
+`--spec 2`.
 
 This was prepared once on the test machine and took about 10 minutes. A `.strata` Compact v3 pack is
 the alternative route (see the table above); the model's license is the one on its Hugging Face model card.
