@@ -1,0 +1,245 @@
+From 20b0729d5286ae536f666f9eec03a5eef66f26b4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
+ =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
+Date: Thu, 17 Dec 2026 21:30:22 +0300
+Subject: [PATCH 5/8] tests: skip CUDA-only IL, geometry-aware s2 and
+ indexed-plan guards on gfx803
+
+---
+ engine/cmake/strata_gpu_engine.cmake          |  3 ++
+ engine/src/kernels/batch_rows_parity.cpp      |  6 +--
+ engine/src/kernels/mmvq_il_parity.cpp         |  8 +++
+ .../src/kernels/s2_expert_grouped_parity.cpp  | 50 +++++++++++--------
+ 4 files changed, 43 insertions(+), 24 deletions(-)
+
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 3ac697e..749d3e6 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -888,6 +888,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     # native_mmvq for every type, shape, T and rows choice
+     add_test(NAME mmvq_il_parity_pf COMMAND mmvq_il_parity --pf 0,2,3,4,5,6)
+     set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
++    # CUDA-only interleaved q8_1 path/tables: the gfx906/gfx803 build returns 77 (skipped), not a failure
++    set_tests_properties(mmvq_il_parity mmvq_il_parity_89table mmvq_il_parity_pf
++                         PROPERTIES SKIP_RETURN_CODE 77)
+     # the wide dequant kernels (a thread per 8 values; sm_61's default), bitwise vs the per-group ones (GPU, synthetic,
+     # no model; --bench adds old/new timings)
+     add_executable(dequant_wide_parity src/kernels/dequant_wide_parity.cpp)
+diff --git a/engine/src/kernels/batch_rows_parity.cpp b/engine/src/kernels/batch_rows_parity.cpp
+index 8a5d22b..12097a8 100644
+--- a/engine/src/kernels/batch_rows_parity.cpp
++++ b/engine/src/kernels/batch_rows_parity.cpp
+@@ -341,7 +341,7 @@ void conv_case(const std::vector<int>& ntok, bool commit) {
+     report(name, same);
+ }
+ 
+-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
++#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+ static void set_plan_fast_env(const char* val) {
+ #ifdef _WIN32
+     _putenv_s("STRATA_RESIDENT_PLAN_FAST", val ? val : "");
+@@ -470,7 +470,7 @@ void indexed_plan_boundaries() {
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
++#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+     const int max_plan_entries = (k::kVerifyMaxT * (int) strata::core::kCompiledGeometry.n_expert_used > 512) ? 1024
+         : (k::kVerifyMaxT > 16 ? 512 : (k::kVerifyMaxT > k::kVerifyNarrowT ? 256 : 128));
+     if (argc == 2 && std::strcmp(argv[1], "--plan-bench") == 0) {
+@@ -507,7 +507,7 @@ int main(int argc, char** argv) {
+         conv_case(std::vector<int>(16, 1), false);
+         conv_case(std::vector<int>(16, 1), true);
+     }
+-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
++#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+     indexed_plan_boundaries();
+     for (int t : {1, 8, 32, 64}) if (t <= k::kVerifyMaxT)
+         for (int k : {8, 10}) if (t * k <= max_plan_entries)
+diff --git a/engine/src/kernels/mmvq_il_parity.cpp b/engine/src/kernels/mmvq_il_parity.cpp
+index a9bdd11..e00e9e9 100644
+--- a/engine/src/kernels/mmvq_il_parity.cpp
++++ b/engine/src/kernels/mmvq_il_parity.cpp
+@@ -470,6 +470,14 @@ int check_tables() {
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++#if defined(STRATA_HIP_GFX906)
++    // Interleaved q8_1 MMVQ and its row tables exist only in the CUDA build
++    // (native_mmvq.cu's `#else // STRATA_HIP_GFX906` stubs).  Nothing to test here.
++    (void) argc;
++    (void) argv;
++    std::printf("mmvq_il_parity: SKIP (interleaved q8_1 MMVQ is CUDA-only; STRATA_HIP_GFX906 build)\n");
++    return 77;
++#endif
+     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
+     const bool emit = bench && argc > 2 && std::string(argv[2]) == "--emit-table";
+     for (int i = 1; i < argc; ++i) {
+diff --git a/engine/src/kernels/s2_expert_grouped_parity.cpp b/engine/src/kernels/s2_expert_grouped_parity.cpp
+index e633e51..66975e5 100644
+--- a/engine/src/kernels/s2_expert_grouped_parity.cpp
++++ b/engine/src/kernels/s2_expert_grouped_parity.cpp
+@@ -23,6 +23,7 @@
+ // the projection.  Bitwise equality with the previous kernels is the contract; on top of it a double-precision
+ // host reference of every up row and every down row checks that the fixture computes an expert at all - two
+ // kernels agreeing on garbage would otherwise pass.
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/f16_bits.hpp"
+ #include "strata/kernels/s2_expert_grouped.hpp"
+ 
+@@ -43,14 +44,16 @@
+ namespace k = strata::kernels;
+ 
+ namespace {
+-// The blob geometry, `cpu/expert.hpp`'s (restated as in the kernel).
+-constexpr int H = 2560, FF = 640, NCH_GU = H / 32, NCH_D = FF / 32;
++// The blob geometry, `cpu/expert.hpp`'s (restated as in the kernel), taken from the geometry this build compiles for.
++constexpr int H = (int) strata::core::kCompiledGeometry.n_embd;
++constexpr int FF = (int) strata::core::kCompiledGeometry.n_ff;
++constexpr int NCH_GU = H / 32, NCH_D = FF / 32;
+ constexpr size_t ROW_GU = H / 4, ROW_D = FF / 4, SC_GU = H / 64, SC_D = FF / 64;
+ constexpr size_t O_D_CODES = 2ull * FF * ROW_GU;
+ constexpr size_t O_GU_SCALES = O_D_CODES + (size_t) H * ROW_D;
+ constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
+ constexpr size_t BLOB = O_D_SCALES + (size_t) H * SC_D * 2;
+-static_assert(BLOB == 1382400, "the Q2_0 expert blob is 1,382,400 bytes");
++static_assert(BLOB % 8 == 0, "the Q2_0 expert blob is 8-byte aligned");
+ constexpr size_t XROW = (size_t) NCH_GU * 34;   // one token's activation row of block_q8_0
+ 
+ int g_fail = 0;
+@@ -263,7 +266,7 @@ Scratch make_scratch(int64_t cap) {
+ void check_all() {
+     std::mt19937 rng(20260928);
+     const Fixture fx = make_blobs(12, rng);
+-    constexpr int K = 10;
++    const int K = (int) strata::core::kCompiledGeometry.n_expert_used;
+ 
+     // Activations for up to 8 tokens, device copies with and without the fp32 scales.
+     std::vector<uint8_t> x;
+@@ -274,9 +277,9 @@ void check_all() {
+     up(d_x, x);
+     up(d_xs, xs);
+ 
+-    // ---- 1. moe_hit_grouped_s2: 9 hits of 10 routed rows, slots and destinations shuffled
++    // ---- 1. moe_hit_grouped_s2: K - 1 hits of K routed rows, slots and destinations shuffled
+     {
+-        const int n_hits = 9;
++        const int n_hits = std::min(K - 1, 9);
+         std::vector<int32_t> slot(n_hits), dst(K);
+         for (int i = 0; i < n_hits; ++i) slot[i] = (int32_t) ((i * 5 + 3) % fx.nb);
+         std::iota(dst.begin(), dst.end(), 0);
+@@ -301,9 +304,11 @@ void check_all() {
+         }
+     }
+ 
+-    // ---- 2. moe_hit_grouped_s2_dev: capacity 10, device count 7
++    // ---- 2. moe_hit_grouped_s2_dev: capacity min(K, 10), device count below it
+     {
+-        const int cap = 10, count = 7;
++        const int cap = std::min(10, K), count = std::min(7, cap - 1);
++        char label[96];
++        std::snprintf(label, sizeof label, "moe_hit_grouped_s2_dev (count %d of %d)", count, cap);
+         std::vector<int32_t> slot(cap), dst(cap);
+         for (int i = 0; i < cap; ++i) slot[i] = (int32_t) ((i * 7 + 1) % fx.nb);
+         std::iota(dst.begin(), dst.end(), 0);
+@@ -319,11 +324,11 @@ void check_all() {
+         std::vector<Entry> ent;
+         for (int i = 0; i < count; ++i) ent.push_back({fx.hb(slot[i]), 0, dst[i]});
+         Run r;
+-        twice("moe_hit_grouped_s2_dev (count 7 of 10)", d_out, (size_t) K * H, s, [&] {
++        twice(label, d_out, (size_t) K * H, s, [&] {
+             k::moe_hit_grouped_s2_dev(fx.d, d_slot, d_dst, d_count, cap, (int64_t) BLOB, d_x, s.p, d_out, nullptr,
+                                       d_xs);
+         }, &r);
+-        reference("moe_hit_grouped_s2_dev (count 7 of 10)", r, s, ent, x, &xs);
++        reference(label, r, s, ent, x, &xs);
+         // the rows of the hits past the count keep the sentinel
+         long touched = 0;
+         for (int i = count; i < cap; ++i)
+@@ -332,13 +337,15 @@ void check_all() {
+                 std::memcpy(&v, &r.out[(size_t) dst[i] * H + c], 4);
+                 touched += v != 0xA5A5A5A5u;
+             }
+-        std::printf("  %-44s rows past the count written: %ld\n", "moe_hit_grouped_s2_dev (count 7 of 10)", touched);
++        std::printf("  %-44s rows past the count written: %ld\n", label, touched);
+         if (touched) ++g_fail;
+     }
+ 
+-    // ---- 3. moe_hit_grouped_s2_multi: 4 tokens x 10 routed entries, 29 hits
++    // ---- 3. moe_hit_grouped_s2_multi: 4 tokens x K routed entries, 29 hits (or fewer for a narrow window)
+     {
+-        const int T = 4, n = T * K, count = 29;
++        const int T = 4, n = T * K, count = std::min(29, n - 1);
++        char label[96];
++        std::snprintf(label, sizeof label, "moe_hit_grouped_s2_multi (%d tokens, %d hits)", T, count);
+         std::vector<int32_t> ent_ids(n);
+         std::iota(ent_ids.begin(), ent_ids.end(), 0);
+         std::shuffle(ent_ids.begin(), ent_ids.end(), rng);
+@@ -359,14 +366,14 @@ void check_all() {
+         std::vector<Entry> ent;
+         for (int i = 0; i < count; ++i) ent.push_back({fx.hb(slot[i]), dst[i] / K, dst[i]});
+         Run r;
+-        twice("moe_hit_grouped_s2_multi (4 tokens, 29 hits)", d_out, (size_t) n * H, s, [&] {
++        twice(label, d_out, (size_t) n * H, s, [&] {
+             k::moe_hit_grouped_s2_multi(fx.d, d_slot, d_dst, d_count, n, (int64_t) BLOB, d_x, d_xs, K, s.p, d_out,
+                                         nullptr);
+         }, &r);
+-        reference("moe_hit_grouped_s2_multi (4 tokens, 29 hits)", r, s, ent, x, &xs);
++        reference(label, r, s, ent, x, &xs);
+     }
+ 
+-    // ---- 4. moe_grouped_s2: 8 tokens x 10 entries in groups of 1..8, one group on a mapped host blob
++    // ---- 4. moe_grouped_s2: 8 tokens x K entries in groups of 1..8, one group on a mapped host blob
+     {
+         const int T = 8, n = T * K;
+         uint8_t* h_host = nullptr;
+@@ -465,7 +472,7 @@ void check_all() {
+         uint8_t* d_x2 = dalloc<uint8_t>(x.size() + 2);
+         ck(cudaMemcpy(d_x2 + 2, x.data(), XROW, cudaMemcpyHostToDevice), "x2");
+         const int n_hits = 3;
+-        std::vector<int32_t> slot{2, 5, 7}, dst{4, 0, 9};
++        std::vector<int32_t> slot{2, 5, 7}, dst{4, 0, K - 1};
+         int32_t* d_slot = dalloc<int32_t>(n_hits);
+         int32_t* d_dst = dalloc<int32_t>(n_hits);
+         up(d_slot, slot);
+@@ -488,7 +495,7 @@ void check_all() {
+         const int nb = 8;
+         uint8_t* d_arena = dalloc<uint8_t>((size_t) nb * STRIDE + 8);
+         const int n_hits = 4;
+-        std::vector<int32_t> slot{6, 1, 3, 0}, dst{2, 7, 5, 8};
++        std::vector<int32_t> slot{6, 1, 3, 0}, dst{2 % K, 7 % K, 5 % K, 8 % K};
+         int32_t* d_slot = dalloc<int32_t>(n_hits);
+         int32_t* d_dst = dalloc<int32_t>(n_hits);
+         up(d_slot, slot);
+@@ -551,7 +558,8 @@ void bench() {
+     float* d_xs = dalloc<float>(xs.size());
+     up(d_x, x);
+     up(d_xs, xs);
+-    constexpr int K = 10, ITERS = 200, SETS = 16;
++    const int K = (int) strata::core::kCompiledGeometry.n_expert_used;
++    constexpr int ITERS = 200, SETS = 16;
+     cudaEvent_t e0, e1;
+     ck(cudaEventCreate(&e0), "ev");
+     ck(cudaEventCreate(&e1), "ev");
+@@ -580,7 +588,7 @@ void bench() {
+ 
+     // per-hit path, decode: 9 hits of 10 (5090-like residency), 5 of 10, and the low-residency 1-3 hits, where the
+     // new kernels' grid (80 gate/up blocks per hit) is below one block per SM - see `STRATA_GROUPED_PAIR_MIN_HITS`
+-    for (const int n_hits : {9, 5, 3, 2, 1}) {
++    for (const int n_hits : {std::min(9, K - 1), std::min(5, K - 1), std::min(3, K - 1), 2, 1}) {
+         std::vector<int32_t> slots((size_t) SETS * n_hits), dst(K);
+         for (auto& v : slots) v = (int32_t) (rng() % nb);
+         std::iota(dst.begin(), dst.end(), 0);
+@@ -601,7 +609,7 @@ void bench() {
+     struct Shape { int T; double share; const char* what; };
+     for (const Shape sh : {Shape{1, 0.0, "1 token, MTP shape"},
+                            Shape{4, 0.0, "4 tokens, no sharing"}, Shape{4, 0.3, "4 tokens, 30% shared"},
+-                           Shape{8, 0.3, "8 tokens, 30% shared"}, Shape{8, 1.0, "8 tokens, all shared (ne 8)"}}) {
++                           Shape{8, 0.3, "8 tokens, 30% shared"}, Shape{8, 1.0, "8 tokens, all shared"}}) {
+         const int n = sh.T * K;
+         std::vector<unsigned long long> gptr((size_t) SETS * n);
+         std::vector<int32_t> gstart((size_t) SETS * (n + 1)), ng(SETS), edst((size_t) SETS * n), etok((size_t) SETS * n);
+-- 
+2.55.0.windows.5
+
