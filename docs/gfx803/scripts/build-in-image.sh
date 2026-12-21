@@ -30,6 +30,7 @@ exec docker run --rm \
     -w /src \
     "$IMAGE" \
     bash -ec "
+        command -v cmake >/dev/null 2>&1 || pip install -q cmake
         cmake -S /src/engine -B /src/$BUILD_DIR -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTRATA_HIP_GFX906=ON -DCMAKE_HIP_ARCHITECTURES=gfx803 -DGPU_TARGETS=gfx803 \
             -DSTRATA_GEOMETRY=q4_lite -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON \
