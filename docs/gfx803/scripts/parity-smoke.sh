@@ -28,6 +28,13 @@ exec docker run --rm \
     -w "/src/$BUILD_DIR" \
     "$IMAGE" \
     bash -ec '
+        for t in mmvq_multi_parity gdn_parity gr_parity q4s_parity q4s_layout_cpu_test; do
+            if cmake --build /src/'"$BUILD_DIR"' --target help 2>/dev/null | grep -qw "$t"; then
+                cmake --build /src/'"$BUILD_DIR"' --target "$t" -j'"${JOBS:-2}"' || exit 1
+            else
+                echo "parity-smoke: target $t not in this build - skipped"
+            fi
+        done
         out=$(ctest -R "mmvq_multi_parity|gdn_parity|gr_parity|q4s_parity|q4s_layout_cpu_test" --output-on-failure 2>&1) || {
             echo "$out"
             exit 1

@@ -1,14 +1,21 @@
 # gfx803 (Polaris: RX 470/480/570/580/590): wave64 port, built from source
 
 This is a **community port**, not part of upstream Strata. It was built and measured on one machine:
-2x AMD RX 570 8 GB, 61 GB RAM, Intel i3-7100, Linux. The engine is 0.2.33. Upstream maintainers do
+2x AMD RX 570 8 GB (a single card is experimental, see Limits), 61 GB RAM, Intel i3-7100, Linux. The engine is 0.2.33. Upstream maintainers do
 not test gfx803; upstream's HIP backend refuses the card (`gfx803` is not in its architecture list,
 and the runtime rejects wave64). This branch carries the changes that make the wave64 gfx906 path
-compile and run on gfx803. RX 580 and the other Polaris cards share the architecture; only the RX 570
-was run. One of the two cards in the tested machine is experimental.
+compile and run on gfx803. RX 580 and the other Polaris cards share the architecture; only the RX 570 was run.
 
 If you have a supported RDNA card, use [AMD_HIP.md](AMD_HIP.md) instead. Polaris has no
 dot4/WMMA/packed-FP16 hardware, so expect modest speeds (see [Measurements](#measurements-2x-rx-570-61-gb-ram)).
+
+## Requirements
+
+- 2×8 GiB AMD Polaris (RX 470/480/570/580/590); a single card is experimental — see [Limits](#limits).
+- Linux with Docker and a ROCm image carrying gfx803 libraries (the host ROCm has none).
+- RAM ≥ 48 GiB (61 GiB in the tested machine).
+- Disk ~70 GB: model shards + prepared pack + build.
+- 4+ CPU threads.
 
 ## What works
 
@@ -37,6 +44,12 @@ cmake -S engine -B build-gfx803 -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-gfx803 --target strata strata-device -j2
 ```
 
+The parity suite needs its test binaries: `cmake --build build-gfx803 --target mmvq_multi_parity gdn_parity gr_parity q4s_parity q4s_layout_cpu_test -j2`, or run `docs/gfx803/scripts/parity-smoke.sh`, which builds the parity targets it runs.
+
+```
+STRATA_SRC=$PWD MODELS_DIR=$PWD/models bash docs/gfx803/scripts/build-in-image.sh
+```
+
 Clone the `gfx803` branch and build from it; the tag `gfx803-port` only marks the code-only state
 that the patch series below is generated from. Helper scripts live in
 [docs/gfx803/scripts](gfx803/scripts) and a ready server config in [docs/gfx803/qwen4-gfx803.json](gfx803/qwen4-gfx803.json).
@@ -52,6 +65,8 @@ Use **unsloth/Qwen4-35B-A3B-MTP-GGUF** UD-Q4_K_M (2 shards; shard 2 carries the 
 ```sh
 python terminal/tools/qwen4_split_gguf.py --gguf ...-00001-of-00002.gguf --out trunk40.gguf
 python terminal/tools/iq_pack.py --gguf trunk40.gguf --out pack --compat-bf16
+```
+
 The MTP runtime is optional but recommended. Build it in two steps: download
 `mtp-Qwen4-35B-A3B-Q8_0.gguf` from unsloth/Qwen4-35B-A3B-MTP-GGUF, then
 
@@ -95,7 +110,7 @@ prose 17.2-17.4 tok/s, short answers 23 tok/s, prefill 68-138 tok/s (prompt-leng
 | Test | Result |
 | --- | --- |
 | 34,549-token prompt | read in 250.7 s = **137.8 tok/s** prefill |
-| 510 tokens generated | 17.1 s = **29.9 tok/s**; the engine log recorded the MTP drafts (no aggregate count kept) |
+| 510 tokens generated | 17.1 s = **29.9 tok/s** |
 | Needle at 84,053 tokens | correct answer, prefill **132.6 tok/s** (633.8 s) |
 
 Soak, 30 minutes / 411 real chat requests: 0 errors, decode median 20.5 tok/s, prefill median 72.5 tok/s.
@@ -116,6 +131,7 @@ decode 18.5-19.5 tok/s on lists, 14.1-14.4 on prose and 9-10 on short answers (s
 
 ## Troubleshooting
 
+- The image is Linux-only; WSL2 ROCm on Polaris is untested.
 - `libhipblas.so.3` not found: build and run inside the ROCm image, not on the host.
 - `HSA_OVERRIDE_GFX_VERSION` is not needed for gfx803 in the tested image.
 - The engine exits with 139 and leaves a ~19 GB core dump: run with `ulimit -c 0` or turn apport off.
