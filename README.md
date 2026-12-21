@@ -177,6 +177,9 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 | **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
 | **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
 
+**AMD Polaris (gfx803, community port):** RX 470/480/570/580/590 build from source and run
+Qwen4-35B-A3B at up to 128K context — [docs/AMD_GFX803.md](docs/AMD_GFX803.md).
+
 <a id="using-it"></a>
 
 ## Tools
