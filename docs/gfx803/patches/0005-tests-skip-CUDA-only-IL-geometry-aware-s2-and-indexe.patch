@@ -1,4 +1,4 @@
-From 20b0729d5286ae536f666f9eec03a5eef66f26b4 Mon Sep 17 00:00:00 2001
+From 6904a4ba6305c05eb5b045fb7927bd55f7781c82 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Thu, 17 Dec 2026 21:30:22 +0300
@@ -13,10 +13,10 @@ Subject: [PATCH 5/8] tests: skip CUDA-only IL, geometry-aware s2 and
  4 files changed, 43 insertions(+), 24 deletions(-)
 
 diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
-index 3ac697e..749d3e6 100644
+index 699a8c90c..1eb4bfdda 100644
 --- a/engine/cmake/strata_gpu_engine.cmake
 +++ b/engine/cmake/strata_gpu_engine.cmake
-@@ -888,6 +888,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+@@ -924,6 +924,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
      # native_mmvq for every type, shape, T and rows choice
      add_test(NAME mmvq_il_parity_pf COMMAND mmvq_il_parity --pf 0,2,3,4,5,6)
      set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
@@ -27,7 +27,7 @@ index 3ac697e..749d3e6 100644
      # no model; --bench adds old/new timings)
      add_executable(dequant_wide_parity src/kernels/dequant_wide_parity.cpp)
 diff --git a/engine/src/kernels/batch_rows_parity.cpp b/engine/src/kernels/batch_rows_parity.cpp
-index 8a5d22b..12097a8 100644
+index 8a5d22b0c..12097a8fd 100644
 --- a/engine/src/kernels/batch_rows_parity.cpp
 +++ b/engine/src/kernels/batch_rows_parity.cpp
 @@ -341,7 +341,7 @@ void conv_case(const std::vector<int>& ntok, bool commit) {
@@ -58,7 +58,7 @@ index 8a5d22b..12097a8 100644
      for (int t : {1, 8, 32, 64}) if (t <= k::kVerifyMaxT)
          for (int k : {8, 10}) if (t * k <= max_plan_entries)
 diff --git a/engine/src/kernels/mmvq_il_parity.cpp b/engine/src/kernels/mmvq_il_parity.cpp
-index a9bdd11..e00e9e9 100644
+index d543819ec..15dbf8fd0 100644
 --- a/engine/src/kernels/mmvq_il_parity.cpp
 +++ b/engine/src/kernels/mmvq_il_parity.cpp
 @@ -470,6 +470,14 @@ int check_tables() {
@@ -77,7 +77,7 @@ index a9bdd11..e00e9e9 100644
      const bool emit = bench && argc > 2 && std::string(argv[2]) == "--emit-table";
      for (int i = 1; i < argc; ++i) {
 diff --git a/engine/src/kernels/s2_expert_grouped_parity.cpp b/engine/src/kernels/s2_expert_grouped_parity.cpp
-index e633e51..66975e5 100644
+index e633e51a0..66975e526 100644
 --- a/engine/src/kernels/s2_expert_grouped_parity.cpp
 +++ b/engine/src/kernels/s2_expert_grouped_parity.cpp
 @@ -23,6 +23,7 @@
