@@ -1,4 +1,4 @@
-From 6a20d9cac8b315e17de2c9bf1be04dab21716ca3 Mon Sep 17 00:00:00 2001
+From de42b0f85ec8d0d051a5655d4c01f9db38d60c3c Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Thu, 17 Dec 2026 16:45:09 +0300
@@ -10,13 +10,12 @@ Subject: [PATCH 3/8] tests: make gfx803 wave64 parity tests geometry- and
  engine/src/kernels/gdn_parity.cpp               |  6 +++---
  engine/src/kernels/kv_stream_parity.cpp         |  9 ++++++---
  engine/src/kernels/qsa_append_groups_parity.cpp |  4 ++--
- engine/src/kernels/qsa_parity.cpp               |  4 ++--
  engine/src/kernels/verify_parity.cpp            | 10 ++++++++--
  engine/tests/hip/gdn_rec_head.cpp               |  6 +++++-
- 7 files changed, 36 insertions(+), 18 deletions(-)
+ 6 files changed, 34 insertions(+), 16 deletions(-)
 
 diff --git a/engine/src/kernels/cvec_parity.cpp b/engine/src/kernels/cvec_parity.cpp
-index 6176c63..b2680ba 100644
+index 6176c6343..b2680bac6 100644
 --- a/engine/src/kernels/cvec_parity.cpp
 +++ b/engine/src/kernels/cvec_parity.cpp
 @@ -7,6 +7,7 @@
@@ -70,7 +69,7 @@ index 6176c63..b2680ba 100644
      k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
      ck(cudaDeviceSynchronize(), "add");
 diff --git a/engine/src/kernels/gdn_parity.cpp b/engine/src/kernels/gdn_parity.cpp
-index c0a5ee4..dfd09c2 100644
+index c0a5ee404..dfd09c2dd 100644
 --- a/engine/src/kernels/gdn_parity.cpp
 +++ b/engine/src/kernels/gdn_parity.cpp
 @@ -95,7 +95,7 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
@@ -101,7 +100,7 @@ index c0a5ee4..dfd09c2 100644
          else if (std::string(argv[i]) == "--bench-deferred") return bench_deferred();
  #endif
 diff --git a/engine/src/kernels/kv_stream_parity.cpp b/engine/src/kernels/kv_stream_parity.cpp
-index 7447401..d554fd4 100644
+index 744740163..d554fd441 100644
 --- a/engine/src/kernels/kv_stream_parity.cpp
 +++ b/engine/src/kernels/kv_stream_parity.cpp
 @@ -81,8 +81,9 @@ template <typename T> T* lalloc(size_t n, std::vector<LazyMapping>& owned) {
@@ -135,7 +134,7 @@ index 7447401..d554fd4 100644
      return bad == 0;
  }
 diff --git a/engine/src/kernels/qsa_append_groups_parity.cpp b/engine/src/kernels/qsa_append_groups_parity.cpp
-index 4178f0b..99aa55a 100644
+index 4178f0bd0..99aa55abc 100644
 --- a/engine/src/kernels/qsa_append_groups_parity.cpp
 +++ b/engine/src/kernels/qsa_append_groups_parity.cpp
 @@ -9,10 +9,10 @@
@@ -151,23 +150,8 @@ index 4178f0b..99aa55a 100644
  };
  struct Slot {
      int8_t *kq, *vq;
-diff --git a/engine/src/kernels/qsa_parity.cpp b/engine/src/kernels/qsa_parity.cpp
-index 3508ff3..e555f9d 100644
---- a/engine/src/kernels/qsa_parity.cpp
-+++ b/engine/src/kernels/qsa_parity.cpp
-@@ -556,8 +556,8 @@ int main(int argc, char** argv) {
-     }
-     std::vector<float> w_kn((size_t) IDXD);
-     for (auto& x : w_kn) x = 1.0f + 0.1f * rnd(1.0);
--    std::vector<float> cos_tab((size_t) (2000 * S.n_rot / 2)), sin_tab(cos_tab.size());
--    strata::kernels::build_rope_table((int) S.n_rot, THETA, 2000, cos_tab.data(), sin_tab.data());
-+    std::vector<float> cos_tab((size_t) (2100 * S.n_rot / 2)), sin_tab(cos_tab.size());
-+    strata::kernels::build_rope_table((int) S.n_rot, THETA, 2100, cos_tab.data(), sin_tab.data());
-     Dev<float> dw_kn, dcos, dsin;
-     dw_kn.put(w_kn);
-     dcos.put(cos_tab);
 diff --git a/engine/src/kernels/verify_parity.cpp b/engine/src/kernels/verify_parity.cpp
-index c186c55..d607980 100644
+index c186c555a..d6079804b 100644
 --- a/engine/src/kernels/verify_parity.cpp
 +++ b/engine/src/kernels/verify_parity.cpp
 @@ -272,10 +272,16 @@ int main(int argc, char** argv) {
@@ -190,7 +174,7 @@ index c186c55..d607980 100644
      std::printf("verify_parity: %s\n", bad ? "FAIL" : "PASS");
      return bad ? 1 : 0;
 diff --git a/engine/tests/hip/gdn_rec_head.cpp b/engine/tests/hip/gdn_rec_head.cpp
-index 6249440..2396924 100644
+index 6249440e8..23969248d 100644
 --- a/engine/tests/hip/gdn_rec_head.cpp
 +++ b/engine/tests/hip/gdn_rec_head.cpp
 @@ -3,6 +3,7 @@

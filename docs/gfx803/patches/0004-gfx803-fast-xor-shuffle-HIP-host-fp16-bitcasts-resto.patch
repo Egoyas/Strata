@@ -1,4 +1,4 @@
-From e72de2ef865e8138f176ed002db75a4862e1fe9d Mon Sep 17 00:00:00 2001
+From bbc274d3028a82737bc52d53d75d210896741b8d Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Thu, 17 Dec 2026 20:47:17 +0300
@@ -21,7 +21,7 @@ Subject: [PATCH 4/8] gfx803: fast xor-shuffle, HIP host-fp16 bitcasts, restore
  12 files changed, 67 insertions(+), 18 deletions(-)
 
 diff --git a/engine/include/strata/core/device.hpp b/engine/include/strata/core/device.hpp
-index 1745f8f..ce60371 100644
+index 1745f8f28..ce60371ca 100644
 --- a/engine/include/strata/core/device.hpp
 +++ b/engine/include/strata/core/device.hpp
 @@ -26,6 +26,7 @@ struct DeviceInfo {
@@ -33,7 +33,7 @@ index 1745f8f..ce60371 100644
  };
  
 diff --git a/engine/include/strata/platform/hip_compat/cuda_fp16.h b/engine/include/strata/platform/hip_compat/cuda_fp16.h
-index 4cd2d3c..652f9f6 100644
+index 4cd2d3c6a..652f9f629 100644
 --- a/engine/include/strata/platform/hip_compat/cuda_fp16.h
 +++ b/engine/include/strata/platform/hip_compat/cuda_fp16.h
 @@ -1,2 +1,12 @@
@@ -50,10 +50,10 @@ index 4cd2d3c..652f9f6 100644
 +static inline __half __short_as_half(short u) { return __builtin_bit_cast(__half, (unsigned short) u); }
 +#endif
 diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
-index 488b70d..5768b79 100644
+index 370e23c0b..68bb3f440 100644
 --- a/engine/include/strata/platform/hip_compat/strata_hip.h
 +++ b/engine/include/strata/platform/hip_compat/strata_hip.h
-@@ -212,10 +212,28 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
+@@ -222,10 +222,28 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
  #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
  
  // Logical 32-lane warps (see the header comment).  The width argument, when given, wins.
@@ -84,7 +84,7 @@ index 488b70d..5768b79 100644
  #define STRATA_SHFL_W(...) STRATA_SHFL_W_I(dummy, ##__VA_ARGS__, STRATA_SHFL_W_GIVEN, STRATA_SHFL_W_DEFAULT)(__VA_ARGS__)
  #define STRATA_SHFL_W_I(d, a, b, ...) b
 diff --git a/engine/include/strata/program/conv_cache.hpp b/engine/include/strata/program/conv_cache.hpp
-index 2bffee4..40498d0 100644
+index 58601a29f..6753d0daa 100644
 --- a/engine/include/strata/program/conv_cache.hpp
 +++ b/engine/include/strata/program/conv_cache.hpp
 @@ -80,10 +80,15 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, con
@@ -107,7 +107,7 @@ index 2bffee4..40498d0 100644
  /// Whether a parked snapshot can be restored without a first-use allocation failing: every card for which the restore
  /// would have to create its copy stream (`stream_ready[i]` false) must have `need_bytes` free. A card that already has a
 diff --git a/engine/src/core/conversation_copy_streams_test.cpp b/engine/src/core/conversation_copy_streams_test.cpp
-index 2680703..b843132 100644
+index 26807039f..b843132cc 100644
 --- a/engine/src/core/conversation_copy_streams_test.cpp
 +++ b/engine/src/core/conversation_copy_streams_test.cpp
 @@ -2,6 +2,7 @@
@@ -137,7 +137,7 @@ index 2680703..b843132 100644
          std::thread t2([&] { pooled = copy_stream_ready(0); });
          t2.join();
 diff --git a/engine/src/core/device.cu b/engine/src/core/device.cu
-index 5c59554..8035df9 100644
+index 5c59554bc..8035df9e0 100644
 --- a/engine/src/core/device.cu
 +++ b/engine/src/core/device.cu
 @@ -26,10 +26,7 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
@@ -183,7 +183,7 @@ index 5c59554..8035df9 100644
      size_t free_b = 0, total_b = 0;
      check(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
 diff --git a/engine/src/core/device_main.cpp b/engine/src/core/device_main.cpp
-index 5e618e6..46ab223 100644
+index 5e618e619..46ab223ed 100644
 --- a/engine/src/core/device_main.cpp
 +++ b/engine/src/core/device_main.cpp
 @@ -71,6 +71,8 @@ int main(int argc, char** argv) {
@@ -196,10 +196,10 @@ index 5e618e6..46ab223 100644
          std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
  #endif
 diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
-index b1297b8..4a30921 100644
+index f20014c9a..494e1f409 100644
 --- a/engine/src/kernels/cuda/fused_gr.cu
 +++ b/engine/src/kernels/cuda/fused_gr.cu
-@@ -2021,7 +2021,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_fast_kernel(GrMulti m) {
+@@ -2150,7 +2150,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_fast_kernel(GrMulti m) {
  __device__ __forceinline__ float xor8(float v) {
  #pragma unroll
  #if defined(__HIPCC__)
@@ -208,7 +208,7 @@ index b1297b8..4a30921 100644
  #else
      for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
  #endif
-@@ -2157,7 +2157,7 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
+@@ -2286,7 +2286,7 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
          if (k >= T) break;
          float v = acc[k];
  #pragma unroll
@@ -218,10 +218,10 @@ index b1297b8..4a30921 100644
      }
  }
 diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
-index 6ecade2..c0ac92d 100644
+index 10623708a..66238037d 100644
 --- a/engine/src/kernels/cuda/iq_kernels.cu
 +++ b/engine/src/kernels/cuda/iq_kernels.cu
-@@ -6498,7 +6498,7 @@ __device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1*
+@@ -6781,7 +6781,7 @@ __device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1*
      }
  #if defined(__HIPCC__)
  #pragma unroll
@@ -231,10 +231,10 @@ index 6ecade2..c0ac92d 100644
      __trap();   // a 64-lane wavefront: mode 1 is gfx906's only
  #endif
 diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
-index e79f018..3a402d3 100644
+index a03b78f22..aa663c198 100644
 --- a/engine/src/kernels/cuda/native_mmvq.cu
 +++ b/engine/src/kernels/cuda/native_mmvq.cu
-@@ -3391,7 +3391,7 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
+@@ -3710,7 +3710,7 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
          for (int i = 0; i < R; ++i) {
              float v = tmp[j][i];
  #pragma unroll
@@ -244,7 +244,7 @@ index e79f018..3a402d3 100644
          }
  }
 diff --git a/engine/src/kernels/cuda/router_top10.cu b/engine/src/kernels/cuda/router_top10.cu
-index cd5cacb..c4649ad 100644
+index cd5cacb33..c4649ad14 100644
 --- a/engine/src/kernels/cuda/router_top10.cu
 +++ b/engine/src/kernels/cuda/router_top10.cu
 @@ -214,7 +214,7 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
@@ -268,10 +268,10 @@ index cd5cacb..c4649ad 100644
          }
          if (bi >= n_expert) break;
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 8430c52..0f7c15e 100644
+index 27613bf12..272f53ae9 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
-@@ -1686,7 +1686,7 @@ void usage() {
+@@ -1776,7 +1776,7 @@ void usage() {
                   "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                   "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                   "                       when you give none) and the prompt does not use CPU experts\n"

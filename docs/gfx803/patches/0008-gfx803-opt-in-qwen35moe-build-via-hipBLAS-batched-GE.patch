@@ -1,4 +1,4 @@
-From 2294ce885dffbe040baaf0524091fe95ce9573c3 Mon Sep 17 00:00:00 2001
+From bb55ba2b9e6e9116f1c8b96cd7ac56eb0b409db0 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Thu, 17 Dec 2026 23:52:05 +0300
@@ -12,7 +12,7 @@ Subject: [PATCH 8/8] gfx803: opt-in qwen35moe build via hipBLAS batched GEMM
  3 files changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
-index 11147c7..247dc3c 100644
+index 12fa148f3..a65950044 100644
 --- a/engine/CMakeLists.txt
 +++ b/engine/CMakeLists.txt
 @@ -108,6 +108,7 @@ if(STRATA_HIP_GFX906)
@@ -24,10 +24,10 @@ index 11147c7..247dc3c 100644
  # and the FP16 path.  MMQ comparison builds come from the v0.2.15 tag.
  # The community-made AMD changes (include/strata/core/amd_community.hpp): on by default.  This option is the build half of the one
 diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
-index d4781bf..4cd94bf 100644
+index c9461a569..a9d49ca61 100644
 --- a/engine/cmake/strata_gpu_engine.cmake
 +++ b/engine/cmake/strata_gpu_engine.cmake
-@@ -632,7 +632,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+@@ -658,7 +658,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
    # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
    # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
    # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
@@ -37,7 +37,7 @@ index d4781bf..4cd94bf 100644
    target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
    target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
 diff --git a/engine/include/strata/platform/hip_compat/cublas_v2.h b/engine/include/strata/platform/hip_compat/cublas_v2.h
-index e45a0b1..d69fd8f 100644
+index 59b25b30e..a55d36eb8 100644
 --- a/engine/include/strata/platform/hip_compat/cublas_v2.h
 +++ b/engine/include/strata/platform/hip_compat/cublas_v2.h
 @@ -14,6 +14,7 @@
