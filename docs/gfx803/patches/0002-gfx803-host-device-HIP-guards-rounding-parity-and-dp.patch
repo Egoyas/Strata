@@ -2,7 +2,7 @@ From 98c04ae2ae60d5286064ea9ad36d65a5ed163103 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Thu, 17 Dec 2026 16:45:09 +0300
-Subject: [PATCH 2/8] gfx803: host/device HIP guards, rounding parity and dp4a
+Subject: [PATCH 2/9] gfx803: host/device HIP guards, rounding parity and dp4a
  ones specialization
 
 ---
