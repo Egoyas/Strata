@@ -924,6 +924,11 @@ struct Engine {
     int dmode = 0;
     uint8_t* d_arena = nullptr;
     size_t arena_used = 0, arena_cap = 0;
+    // Small permanent allocations (norms, biases, logits) are carved from 16 MiB slabs: HIP on GCN/gfx803 rounds every
+    // hipMalloc up to a 2 MiB page, so hundreds of small tensors otherwise waste >1 GiB of an 8 GiB card.
+    uint8_t* d_pool_cur = nullptr;
+    size_t d_pool_left = 0;
+    std::vector<void*> d_pool_slabs;
     template <typename T>
     T* dalloc(size_t n, size_t* acct = nullptr) {
         if (dmode) {
@@ -936,14 +941,35 @@ struct Engine {
             arena_used += b;
             return (T*)q;
         }
+        const size_t bytes = n * sizeof(T);
+        if (bytes > 0 && bytes <= (size_t{1} << 20)) {
+            const size_t b = (bytes + 255) & ~(size_t)255;
+            if (b > d_pool_left) {
+                const size_t slab = std::max<size_t>(b, (size_t{16} << 20));
+                void* s = nullptr;
+                cudaError_t e = cudaMalloc(&s, slab);
+                if (e != cudaSuccess) {
+                    std::fprintf(stderr, "cudaMalloc %.2f MiB failed: %s\n", slab / 1048576.0, cudaGetErrorString(e));
+                    std::exit(2);
+                }
+                d_pool_slabs.push_back(s);
+                d_pool_cur = reinterpret_cast<uint8_t*>(s);
+                d_pool_left = slab;
+            }
+            void* q = d_pool_cur;
+            d_pool_cur += b;
+            d_pool_left -= b;
+            if (acct) *acct += bytes;
+            return reinterpret_cast<T*>(q);
+        }
         void* p = nullptr;
-        cudaError_t e = cudaMalloc(&p, n * sizeof(T));
+        cudaError_t e = cudaMalloc(&p, bytes);
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "cudaMalloc %.2f MiB failed: %s\n", n * sizeof(T) / 1048576.0, cudaGetErrorString(e));
+            std::fprintf(stderr, "cudaMalloc %.2f MiB failed: %s\n", bytes / 1048576.0, cudaGetErrorString(e));
             std::exit(2);
         }
-        if (acct) *acct += n * sizeof(T);
-        return (T*)p;
+        if (acct) *acct += bytes;
+        return static_cast<T*>(p);
     }
 
     // KV buffers: plain device memory, or (HIP, VMM available, NCX_ELASTIC_KV=1) a reserved address range whose physical memory follows the context
@@ -2017,7 +2043,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         alloc_row_scratch((size_t)Tmax);
         dmode = 0;
         const size_t row_bytes = arena_used + 256;
-        d_row_buf = dalloc<uint8_t>(row_bytes);
+        if (d_stage && stage_cap >= row_bytes) {
+            // hipFree does not return memory to hipMemGetInfo on gfx803: reuse the trunk upload staging buffer instead.
+            d_row_buf = d_stage;
+            d_stage = nullptr;
+            stage_cap = 0;
+        } else {
+            d_row_buf = dalloc<uint8_t>(row_bytes);
+        }
         d_arena = d_row_buf;
         arena_cap = row_bytes;
         arena_used = 0;

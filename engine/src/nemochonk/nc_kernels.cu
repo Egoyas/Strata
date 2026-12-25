@@ -24,6 +24,19 @@ int nc_device_sm_version(int dev_id) {
     if (dev_id >= 0 && dev_id < 32 && g_dev_sm_cache[dev_id] != 0) {
         return g_dev_sm_cache[dev_id];
     }
+#if defined(STRATA_USE_HIP)
+    // GCN (gfx803) has no BF16/FP16 tensor cores and no sm_80-era paths: HIP reports gfx803 as compute capability
+    // 8.0, which would select BF16 cuBLAS calls and sm_80 branches. Report the portable pre-Volta class instead.
+    {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev_id) == cudaSuccess && prop.gcnArchName[0] != '\0' &&
+            (std::strncmp(prop.gcnArchName, "gfx803", 6) == 0 || std::strncmp(prop.gcnArchName, "gfx802", 6) == 0 ||
+             std::strncmp(prop.gcnArchName, "gfx801", 6) == 0)) {
+            if (dev_id >= 0 && dev_id < 32) g_dev_sm_cache[dev_id] = 60;
+            return 60;
+        }
+    }
+#endif
     int major = 8, minor = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_id) != cudaSuccess) {
         return 80;
@@ -32,6 +45,17 @@ int nc_device_sm_version(int dev_id) {
     int sm = major * 10 + minor;
     if (dev_id >= 0 && dev_id < 32) g_dev_sm_cache[dev_id] = sm;
     return sm;
+}
+
+int nc_device_max_threads_per_block() {
+    static int cached = -1;
+    if (cached < 0) {
+        cudaDeviceProp prop{};
+        cached = (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.maxThreadsPerBlock > 0)
+                     ? prop.maxThreadsPerBlock
+                     : 1024;
+    }
+    return cached;
 }
 
 bool nc_device_has_bf16_tc(int dev_id) {
@@ -2176,6 +2200,8 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                        int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
                        bool neg_exp_a_prebaked, bool hh_outer) {
     if (!cublas || !workspace || T <= 0 || n_heads <= 0) return false;
+    // The WY sequence kernels launch 320/512 threads per block; on GCN (gfx803, max 256) the caller runs the recurrence.
+    if (nc_device_max_threads_per_block() < 512) return false;
     const size_t per_chunk_bytes = (size_t)n_heads * sizeof(GdpWyBlock);
     const int max_chunks = (int)(workspace_bytes / per_chunk_bytes);
     if (max_chunks < 1) return false;
@@ -3544,7 +3570,7 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 #else
     (void)use_tc;
 #endif
-    if (head_dim == 256 && (n_heads & 15) == 0) {
+    if (head_dim == 256 && (n_heads & 15) == 0 && nc_device_max_threads_per_block() >= 512) {
         int n_splits = 1;
         if (T <= 8) n_splits = 32;  // nc-fastmtp: one split count for every row of a decode window, so a row gives the bits it gives alone (T == 1)
         else if (T == 1 && max_kv >= 512) n_splits = 32;

@@ -20,6 +20,16 @@
 
 namespace ncx {
 
+// Highest workgroup size the current device accepts (256 on GCN/gfx803, 1024 on newer AMD/NVIDIA cards).
+int ncx_max_threads_per_block() {
+    static int cached = -1;
+    if (cached < 0) {
+        cudaDeviceProp p{};
+        cached = (cudaGetDeviceProperties(&p, 0) == cudaSuccess && p.maxThreadsPerBlock > 0) ? p.maxThreadsPerBlock : 1024;
+    }
+    return cached;
+}
+
 // ------------------------------------------------------------------------------------------------
 // FWHT128 helper: all 128 threads of the block call it on s[0..127]
 // ------------------------------------------------------------------------------------------------
@@ -1499,15 +1509,16 @@ void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht
 __global__ void k_sort_topk_rows(int32_t* __restrict__ rows, int topk) {
     __shared__ int32_t s[2048];
     int32_t* r = rows + (size_t)blockIdx.x * topk;
-    const int tid = threadIdx.x;  // 1024 threads, two elements each
-    for (int i = tid; i < 2048; i += 1024) {
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    for (int i = tid; i < 2048; i += nt) {
         int32_t v = i < topk ? r[i] : 0x7fffffff;
         s[i] = v < 0 ? 0x7fffffff : v;
     }
     __syncthreads();
     for (int k = 2; k <= 2048; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = tid; i < 2048; i += 1024) {
+            for (int i = tid; i < 2048; i += nt) {
                 const int ixj = i ^ j;
                 if (ixj > i) {
                     const bool up = (i & k) == 0;
@@ -1518,11 +1529,12 @@ __global__ void k_sort_topk_rows(int32_t* __restrict__ rows, int topk) {
             __syncthreads();
         }
     }
-    for (int i = tid; i < topk; i += 1024) r[i] = s[i] == 0x7fffffff ? -1 : s[i];
+    for (int i = tid; i < topk; i += nt) r[i] = s[i] == 0x7fffffff ? -1 : s[i];
 }
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st) {
     if (topk > 2048) { std::fprintf(stderr, "launch_sort_topk_rows: topk %d > 2048\n", topk); std::abort(); }
-    k_sort_topk_rows<<<nrows, 1024, 0, st>>>(rows, topk);
+    const int nth = ncx_max_threads_per_block() >= 512 ? 512 : 256;
+    k_sort_topk_rows<<<nrows, nth, 0, st>>>(rows, topk);
 }
 
 __device__ __forceinline__ uint32_t ncx_ord_u32(float f) {
