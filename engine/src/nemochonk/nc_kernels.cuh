@@ -19,6 +19,7 @@ namespace strata::nemochonk {
 bool nc_device_has_bf16_tc(int dev_id);
 bool nc_use_fp32_prefill(int dev_id);
 int  nc_device_sm_version(int dev_id);
+int  nc_device_max_threads_per_block();
 
 inline void nc_check_cublas(cublasStatus_t st, const char* where) {
     if (st != CUBLAS_STATUS_SUCCESS) {
