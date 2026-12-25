@@ -111,6 +111,7 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
 #define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
 #define cudaGetSymbolAddress hipGetSymbolAddress
 #define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaPointerAttributes hipPointerAttribute_t
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
 #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
