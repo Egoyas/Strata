@@ -53,7 +53,7 @@ STRATA_SRC=$PWD MODELS_DIR=$PWD/models bash docs/gfx803/scripts/build-in-image.s
 Clone the `gfx803-0242` branch and build from it; the tag `gfx803-port-0242` only marks the code-only state
 that the patch series below is generated from. Helper scripts live in
 [docs/gfx803/scripts](gfx803/scripts) and a ready server config in [docs/gfx803/qwen4-gfx803.json](gfx803/qwen4-gfx803.json).
-The eight code commits are also published as a patch series under
+The nine code commits are also published as a patch series under
 [docs/gfx803/patches](gfx803/patches); apply them as a whole series with
 `git am docs/gfx803/patches/*.patch` — do not apply single files, 0006 and later depend on the
 earlier ones.
