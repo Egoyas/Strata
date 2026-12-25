@@ -3190,6 +3190,7 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const void
                                               const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                               int pos_start, int T, int n_heads, int sm_ver, int kv_fmt, cudaStream_t st) {
     if (T <= 8 || n_heads != 16) return false;
+    if (ncx_max_threads_per_block() < 512) return false;  // gfx803: 16-warp portable kernel needs 512 threads
 #if !defined(STRATA_USE_HIP)
     static const bool tc75_ok = !std::getenv("NCX_MQA_TC75") || std::atoi(std::getenv("NCX_MQA_TC75")) != 0;
     if (sm_ver >= 75 && (sm_ver != 75 || tc75_ok)) {
