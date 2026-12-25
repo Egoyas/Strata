@@ -394,6 +394,13 @@ inline ArchConfig arch_table(ArchClass c) {
 inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gib = 0.0) {
     double gib = (double)a.vram_bytes / 1073741824.0;
     if (vram_cap_gib > 0.0 && vram_cap_gib < gib) gib = vram_cap_gib;
+    // gfx803 (GCN, Polaris): conservative profile until measured: skip the chunked WY GDP prefill (320/512-thread
+    // kernels, hipBLAS strided batches) and graph capture; run the per-token recurrence and plain launches.
+    if (a.name.find("gfx803") != std::string::npos) {
+        k.gdp_wy = false;
+        k.graphs = false;
+        if (k.default_tmax > 512) k.default_tmax = 512;
+    }
     switch (a.cls) {
         case ArchClass::BW_SMALL:
             if (gib <= 12.5) k.default_tmax = 1024;

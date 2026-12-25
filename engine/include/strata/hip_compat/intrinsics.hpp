@@ -134,12 +134,19 @@ __device__ __forceinline__ T shfl_sync(uint32_t mask, T value, int source_lane, 
 
 __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
     require_full_wave_mask(mask);
-    return static_cast<unsigned>(__ballot(predicate));
+    // On wave64 __ballot returns all 64 lanes: return the 32-lane logical warp's half (CUDA warp semantics).
+    const unsigned long long b = static_cast<unsigned long long>(__ballot(predicate));
+    return static_cast<unsigned>((__lane_id() & 32) ? (b >> 32) : b);
 }
 
 __device__ __forceinline__ int any_sync(uint32_t mask, int predicate) {
     require_full_wave_mask(mask);
-    return __any(predicate);
+    return ballot_sync(mask, predicate) != 0;
+}
+
+__device__ __forceinline__ int all_sync(uint32_t mask, int predicate) {
+    require_full_wave_mask(mask);
+    return ballot_sync(mask, predicate) == 0xffffffffu;
 }
 
 // Exact wave32 emulation of CUDA's __match_any_sync(0xffffffffu, value).
@@ -149,18 +156,18 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
     require_full_wave_mask(mask);
     const unsigned u = static_cast<unsigned>(value);
     unsigned m = 0xffffffffu;
-    if (__all((value >= -256) & (value < 256))) {
+    if (all_sync(mask, (value >= -256) & (value < 256))) {
 #pragma unroll
         for (int b = 0; b < 9; ++b) {
             const unsigned bit = (u >> b) & 1u;
-            const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+            const unsigned bal = ballot_sync(mask, static_cast<int>(bit));
             m &= bit ? bal : ~bal;
         }
         return m;
     }
     for (int b = 0; b < 32; ++b) {
         const unsigned bit = (u >> b) & 1u;
-        const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+        const unsigned bal = ballot_sync(mask, static_cast<int>(bit));
         m &= bit ? bal : ~bal;
     }
     return m;
