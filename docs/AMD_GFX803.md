@@ -1,7 +1,7 @@
 ﻿# gfx803 (Polaris: RX 470/480/570/580/590): wave64 port, built from source
 
 This is a **community port**, not part of upstream Strata. It was built and measured on one machine:
-2x AMD RX 570 8 GB (a single card is experimental, see Limits), 61 GB RAM, Intel i3-7100, Linux. The engine is 0.2.42 (the port is rebased onto it; build and parity were re-run on it). Upstream maintainers do
+2x AMD RX 570 8 GB (a single card is experimental, see Limits), 61 GB RAM, Intel i3-7100, Linux. The engine is 0.2.44 (the port is rebased onto it; build and parity were re-run on it). Upstream maintainers do
 not test gfx803; upstream's HIP backend refuses the card (`gfx803` is not in its architecture list,
 and the runtime rejects wave64). This branch carries the changes that make the wave64 gfx906 path
 compile and run on gfx803. RX 580 and the other Polaris cards share the architecture; only the RX 570 was run.
@@ -50,12 +50,12 @@ The parity suite needs its test binaries: `cmake --build build-gfx803 --target m
 STRATA_SRC=$PWD MODELS_DIR=$PWD/models bash docs/gfx803/scripts/build-in-image.sh
 ```
 
-Clone the `gfx803-0242` branch and build from it; the tag `gfx803-port-0242` only marks the code-only state
+Clone the `gfx803-0244` branch and build from it; the tag `gfx803-port-0244` only marks the code-only state
 that the patch series below is generated from. Helper scripts live in
 [docs/gfx803/scripts](gfx803/scripts) and a ready server config in [docs/gfx803/qwen4-gfx803.json](gfx803/qwen4-gfx803.json).
 The nine code commits are also published as a patch series under
 [docs/gfx803/patches](gfx803/patches); apply them as a whole series with
-`git am docs/gfx803/patches/*.patch` — do not apply single files, 0006 and later depend on the
+`git am docs/gfx803/patches/*.patch` - do not apply single files, later patches depend on the
 earlier ones.
 
 ## Prepare the model (GGUF, primary)
