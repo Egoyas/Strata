@@ -10,6 +10,7 @@
 #endif
 #endif
 #include <cstdlib>
+#include <cstring>
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
 // Do not let HIP's legacy macro corrupt libstdc++ attribute names.
@@ -89,11 +90,11 @@
 #define cudaHostAllocPortable hipHostAllocPortable
 #endif
 #define cudaHostGetDevicePointer(...) (::strata::hip_compat::host_get_device_pointer(__VA_ARGS__))
-#define cudaHostRegister hipHostRegister
+#define cudaHostRegister (::strata::hip_compat::host_register)
 #define cudaHostRegisterMapped hipHostRegisterMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostRegisterReadOnly hipHostRegisterReadOnly
-#define cudaHostUnregister hipHostUnregister
+#define cudaHostUnregister (::strata::hip_compat::host_unregister)
 #define cudaLaunchHostFunc hipLaunchHostFunc
 #define cudaMalloc hipMalloc
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
@@ -174,6 +175,29 @@ inline hipError_t host_get_device_pointer(T** device_pointer, void* host_pointer
 template <typename T>
 inline hipError_t malloc_host(T** pointer, size_t bytes) {
     return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, hipHostMallocDefault);
+}
+// ROCm/HIP on gfx803 (Polaris, ROCm 10.2 core): hipHostRegister succeeds, but a later hipMemcpy/hipMemcpyAsync
+// into the registered range segfaults (reproduced with a minimal HIP probe). Keep the range pageable instead.
+inline bool host_register_unsafe() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return true;
+#else
+    static const bool unsafe = [] {
+        int dev = 0;
+        hipDeviceProp_t p{};
+        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&p, dev) != hipSuccess) return false;
+        return std::strncmp(p.gcnArchName, "gfx803", 6) == 0;
+    }();
+    return unsafe;
+#endif
+}
+inline hipError_t host_register(void* ptr, size_t size, unsigned int flags) {
+    if (host_register_unsafe()) return hipSuccess;
+    return hipHostRegister(ptr, size, flags);
+}
+inline hipError_t host_unregister(void* ptr) {
+    if (host_register_unsafe()) return hipSuccess;
+    return hipHostUnregister(ptr);
 }
 }  // namespace strata::hip_compat
 
