@@ -23,7 +23,7 @@ dot4/WMMA/packed-FP16 hardware, so expect modest speeds (see [Measurements](#mea
 | --- | --- | --- |
 | Qwen4-35B-A3B UD-Q4_K_M | GGUF trunk40 + pack + PLE shard2, 2 GPUs + MTP | The tested route. Context up to 128K (131,072) measured. |
 | Qwen4-35B-A3B, `.strata` Compact v3 | Q4S on the main route, 128K | Parity 4/4 at 0 ULP (`q4s_parity`, `q4s_layout_cpu_test`). Decode is slower than GGUF; prefill is faster. |
-| Muse-Glimmer 1.5 30B (BF16) | `strata-glimmer` standalone HIP lane, 2 GPUs + CPU FFN | Unmodified upstream HIP lane runs on gfx803. Needs both cards; 51.90 GiB BF16 weights with 36.0 GiB of FFN in RAM. Decode 0.27 tok/s (CPU-bound). Details below. |
+| Muse-Glimmer 1.5 30B (Q8_0) | `strata-glimmer` standalone HIP lane, 2 GPUs + CPU FFN | Unmodified upstream HIP lane runs on gfx803. Needs both cards; 27.58 GiB Q8_0 weights with 12.0 GiB of FFN in RAM. Decode 0.9 tok/s. BF16 also runs (0.27 tok/s). Details below. |
 
 Everything below uses Qwen4-35B-A3B on that machine unless a section says otherwise.
 
@@ -119,13 +119,13 @@ Soak, 30 minutes / 411 real chat requests: 0 errors, decode median 20.5 tok/s, p
 `.strata` Compact v3 (Q4S), context 4K: prefill 108 tok/s against 68 for GGUF (about 1.6x faster);
 decode 18.5-19.5 tok/s on lists, 14.1-14.4 on prose and 9-10 on short answers (slower than GGUF).
 
-## Muse-Glimmer 1.5 30B (BF16)
+## Muse-Glimmer 1.5 30B (Q8_0 and BF16)
 
 The third family of this port. Upstream already ships a **HIP lane** for `strata-glimmer`
 (`engine/src/glimmer/hip`, wave32 RDNA2/3/3.5/4). On gfx803 it needs **no code changes**: the arch macros
 (`GLIMMER_HIP_IS_GFX12/11/103`) are all zero, so WMMA/fdot2/DPP paths compile out, `dp4a` falls back to the
-software loop, and the portable split-KV attention / dense fallback GEMMs are used. This was verified on the
-BF16 build of the model; the port is a build + runtime verification, not a patch.
+software loop, and the portable split-KV attention / dense fallback GEMMs are used. Verified on the Q8_0
+build and on the BF16 build; the port is a build + runtime verification, not a patch.
 
 Build (standalone, no CUDA compiler needed):
 
@@ -136,38 +136,40 @@ cmake -S engine/src/glimmer -B build-glimmer-hip -G Ninja -DCMAKE_BUILD_TYPE=Rel
 cmake --build build-glimmer-hip --target strata-glimmer -j8
 ```
 
-Run (BF16, `Muse-Glimmer-1.5-30B-BF16.gguf`, 55,725,521,120 bytes, 51.90 GiB):
+Run (recommended: `Muse-Glimmer-1.5-30B-Q8_0.gguf`, 29,612,982,336 bytes, 27.58 GiB):
 
 ```sh
-strata-glimmer --serve --model /models/glimmer/Muse-Glimmer-1.5-30B-BF16.gguf \
-  --ctx 4096 --gpus 2 --parallel 1 --kv q8_0
+strata-glimmer --serve --model /models/glimmer/Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --ctx 8192 --gpus 2 --parallel 1 --kv q8_0
 ```
 
 **Both cards are mandatory.** One 8 GB card cannot hold the non-FFN weights of 52 layers (~25 GiB of
 attention/embeddings), so a 1-GPU start dies with `FAIL cudaMalloc ... out of memory` inside `model.load`
-(`glimmer_model.hpp:235`). With two cards the planner splits the layers byte-balanced (7.28 + 7.31 GiB) and
-puts **48 layers' FFN on the CPU** (3,693 groups, 36,006.8 MiB in RAM, one host worker on the i3): the
-`hybrid CPU+GPU FFN active` line. 61 GiB RAM is enough; SSD is not used.
+(`glimmer_model.hpp:235`). With two cards the planner splits the layers byte-balanced (7.34 + 7.28 GiB) and
+puts part of the FFN on the CPU: **31 layers** (2,375 groups, 12,301.8 MiB in RAM) at Q8_0, **48 layers**
+(3,693 groups, 36,006.8 MiB) at BF16. One host worker on the i3; 61 GiB RAM is enough, SSD is not used.
 
 Verification (2x RX 570, 61 GB RAM, greedy):
 
-| Test | Result |
-| --- | --- |
-| "The capital of France is" (5 tokens), 16 generated | `The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is Madrid.` |
-| Same run twice | identical token ids (deterministic) |
-| 81-token prompt, 8 generated | `The city has many parks and gardens.` |
-| Prefill | 0.9-1.0 tok/s (81 tokens in 84.5 s) |
-| Decode | **0.27 tok/s** (3.2-3.7 s per token) |
+| Test | Q8_0 (27.6 GiB) | BF16 (51.9 GiB) |
+| --- | --- | --- |
+| "The capital of France is" (5 tokens), 16 generated | coherent (same family of answers) | `The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is Madrid.` |
+| Same run twice | deterministic | deterministic |
+| 81-token prompt, 8 generated | coherent | `The city has many parks and gardens.` |
+| Prefill | ~1.2 tok/s | 0.9-1.0 tok/s |
+| Decode | **0.9 tok/s** (1.14 s per token) | **0.27 tok/s** (3.2-3.7 s per token) |
 
-Decode is CPU-bound: every token reads the 36 GB of BF16 FFN weights held in RAM at i3 memory bandwidth.
-That is the price of the biggest quant; a 6-bit or 8-bit build would need far less CPU FFN and run faster.
+Decode is CPU-bound: every token reads the CPU-held FFN weights (12.3 GiB at Q8_0, 36.0 GiB at BF16) at i3
+memory bandwidth; Q8_0 is ~3.3x faster than BF16 and is the build to use on this box.
 
 Running under `strata launch` (Control 0.1.96): a shape component `glimmer` (component id `strata-glimmer`,
 arch `muse-glimmer`, package `components/shapes/glimmer/engine/<ver>-linux-x86_64-hip`) with a wrapper that
 execs the local binary in the image and whitelists `GLIMMER_*` env. Control's plan omitted two things that
 must be added to the run config: `--gpus 2` and `env: {"HIP_VISIBLE_DEVICES": "0,1"}`. Control also looks for
 the pack under `models/glimmer-<BUILD>`; a symlink to the real folder is enough. The tokenizer is written by
-`strata-glimmer --export-tokenizer <model> <dir>`.
+`strata-glimmer --export-tokenizer <model> <dir>`. The saved preset is `glimmer-q8_0-8k` (ctx 8192, port 8091,
+`reasoning_effort` max).
+
 
 
 ## Limits
@@ -180,8 +182,8 @@ the pack under `models/glimmer-<BUILD>`; a symlink to the real folder is enough.
 - qwen35moe (Qwen3.6/Ornith): compiles only with `-DSTRATA_ENABLE_GFX906_QWEN35=ON`; at runtime it is
   blocked by 1024-thread blocks (gfx803 allows at most 256 threads per workgroup).
 - Muse-Glimmer: no Vision (`--mmproj`) and no DFlash-2 (`--draft`) on gfx803 (the planner puts vision on the
-  CPU and the BF16 companions were not fetched); decoding is 0.27 tok/s at BF16 because the CPU carries 36 GiB
-  of FFN.
+  CPU and the companions were not fetched); decoding is 0.9 tok/s at Q8_0 (12 GiB FFN in RAM) and 0.27 tok/s at
+  BF16 (36 GiB), both CPU-bound.
 - No pictures: the local package has no `strata-vision`.
 
 ## Troubleshooting
