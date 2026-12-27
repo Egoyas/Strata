@@ -171,6 +171,28 @@ the pack under `models/glimmer-<BUILD>`; a symlink to the real folder is enough.
 `reasoning_effort` max).
 
 
+## NemoChonk ncx runtime (branch `gfx803-nemochonk`)
+
+The same standalone HIP `ncx` runtime (`strata-nemochonk`) runs NemoChonk-Nano-95B-A7B on gfx803:
+
+```sh
+cmake -S engine/src/nemochonk/hip -B build-nemo-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH=gfx803
+ninja -C build-nemo-hip ncx      # output: build-nemo-hip/strata-nemochonk
+```
+
+`ncx_arch.hpp` has a measured **Polaris (gfx803)** class (`ArchClass::POLARIS`, classified by the
+`gfx803`/`gfx802` gcnArchName). The profile is measured on the RX 570 test machine (28.12.2026,
+NemoChonk IQ2_XS/Compact/Ultra, 1 GPU + 4 CPU threads, KV q8_0):
+
+- `graphs=false`, `gdp_wy=false` (HIP graph capture crashes gfx803; chunked WY needs 320/512-thread blocks);
+- `w1_rows_per_warp=2`, `w2_passes=2`, `scratch_div=32`, `reserve_gib=0.03125` (32 MiB);
+- `default_tmax=8`, `cpu_on_pool_frac=0.50` (auto CPU experts on 4 threads when the 8 GiB VRAM pool
+  covers <50% of the experts), `cpu_admit=2` (promote a missed expert into VRAM after 2 CPU misses).
+
+Measured (NemoChonk-Nano-95B-A7B GSQ-RCO-IQ2_XS 28.95 GiB, ctx 128K, KV q8_0): **26.36 prefill /
+14.82 decode t/s** with the tuned preset, **26.21 / 14.26 t/s** with only `--kv q8_0 --ram-gib 28.94`
+(profile defaults); quality suite 23/23. The 2-GPU peer-POOL path (`--peer-device 1 --peer-pool`) is
+not usable on this port yet: it is fast (36.7/22.8 t/s) but returns token 0 on the GGUF IQ build.
 
 ## Limits
 

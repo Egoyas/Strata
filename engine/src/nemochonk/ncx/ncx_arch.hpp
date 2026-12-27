@@ -25,7 +25,7 @@
 
 namespace ncx {
 
-enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, PASCAL_SM60, RDNA4, RDNA3, RDNA35, RDNA2 };
+enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, PASCAL_SM60, RDNA4, RDNA3, RDNA35, RDNA2, POLARIS };
 
 inline const char* arch_class_name(ArchClass c) {
     switch (c) {
@@ -43,6 +43,7 @@ inline const char* arch_class_name(ArchClass c) {
         case ArchClass::RDNA3: return "RDNA3";
         case ArchClass::RDNA35: return "RDNA3.5";
         case ArchClass::RDNA2: return "RDNA2";
+        case ArchClass::POLARIS: return "Polaris";
         default: return "unknown";
     }
 }
@@ -102,6 +103,7 @@ struct ArchConfig {
     bool grouped_prefill = false;  // tensor-core prefill of the routed experts grouped by expert (ncx_expert_grouped.inc); off until measured on the class
     bool bw_experts = false;       // sp-pp-bw: sm_120 block-scaled MXFP4 MMA (kind::mxf8f6f4) for the MXFP4 experts of the grouped prefill path; NCX_BW=1/0 overrides
     double cpu_on_pool_frac = 0;  // > 0: CPU experts for the misses even below 16 host threads while the pool holds less than this share of the experts (sp-fleet: 2080 Ti +47% decode)
+    int cpu_admit = 0;          // > 0: slow-link promotion threshold measured for the class (0 = the code's default / link heuristic)
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
     bool shortcut_overlap = false;  // nc-fastmtp: decode windows run the mixer on a 2nd stream beside the routed experts (ShortcutMoE: they read the pre-mixer residual)
     bool measured = false;      // true only for entries measured on a card of this class
@@ -142,6 +144,7 @@ inline bool detect_arch(int dev, ArchInfo& a) {
         else if (g.rfind("gfx1151", 0) == 0 || g.rfind("gfx1150", 0) == 0) a.cls = ArchClass::RDNA35;
         else if (g.rfind("gfx110", 0) == 0) a.cls = ArchClass::RDNA3;
         else if (g.rfind("gfx103", 0) == 0) a.cls = ArchClass::RDNA2;
+        else if (g.rfind("gfx803", 0) == 0 || g.rfind("gfx802", 0) == 0) a.cls = ArchClass::POLARIS;
         else a.cls = ArchClass::UNKNOWN;
         a.name += std::string(" (") + g.substr(0, g.find(':')) + ")";
     }
@@ -151,7 +154,8 @@ inline bool detect_arch(int dev, ArchInfo& a) {
                                                             {"ampere", ArchClass::AMPERE}, {"hopper", ArchClass::HOPPER}, {"gb10", ArchClass::GB10},
                                                             {"turing", ArchClass::TURING}, {"volta", ArchClass::VOLTA}, {"pascal", ArchClass::PASCAL},
                                                             {"pascal-sm60", ArchClass::PASCAL_SM60},
-                                                            {"rdna4", ArchClass::RDNA4}, {"rdna3", ArchClass::RDNA3}, {"rdna35", ArchClass::RDNA35}, {"rdna2", ArchClass::RDNA2}};
+                                                            {"rdna4", ArchClass::RDNA4}, {"rdna3", ArchClass::RDNA3}, {"rdna35", ArchClass::RDNA35}, {"rdna2", ArchClass::RDNA2},
+                                                            {"polaris", ArchClass::POLARIS}};
         for (auto& e : m) if (std::strcmp(f, e.n) == 0) a.cls = e.c;
     }
     return true;
@@ -385,6 +389,24 @@ inline ArchConfig arch_table(ArchClass c) {
             k.source = "RX 6700 XT gfx1031 (boxia, Linux): RDNA2 zero-spill fdot2 GEMM+grouped, sdot4 experts, tmax 1024+pp4096, cpu_on_pool_frac=0.40";
             break;
         case ArchClass::HOPPER: k.expert_i8 = 2; k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane); dp4a experts"; break;
+        case ArchClass::POLARIS:
+            // AMD RX 570 / gfx803 (Polaris, GCN4, 32 SMs, 8 GiB): measured on testgpu 28.12.2026 with NemoChonk-Nano-95B-A7B
+            // IQ2_XS (GGUF) + Compact/Ultra (.strata), 1 GPU + 4 CPU expert threads, KV q8_0, ctx 32K/128K.
+            // Polaris has no dp4a / WMMA / packed FP16: the float expert kernels, per-token GDP recurrence and plain launches stay.
+            k.graphs = false;            // HIP graph capture crashes the gfx803 kernels (first request rc=139)
+            k.gdp_wy = false;            // chunked WY GDP prefill needs 320/512-thread blocks; gfx803 allows 256
+            k.w1_rows_per_warp = 2;      // A/B 32K/128K: 2/2 beats 4/4 by ~20-30% prefill / ~10% decode
+            k.w2_passes = 2;
+            k.scratch_div = 32;          // 1/32 scratch: +2-4% prefill, frees VRAM for hot expert slots
+            k.reserve_gib = 0.03125;     // 32 MiB; 8 GiB card fits GPU used 7.99/8.00
+            k.default_tmax = 8;          // CPU experts work on 8-token prefill chunks: prefill 7.2 -> 20+ t/s
+            k.cpu_on_pool_frac = 0.50;   // 25.25 GiB experts on 8 GiB VRAM: pool covers ~17-20% -> auto CPU experts (4 threads)
+            k.cpu_admit = 2;             // A/B admit 2 vs 16: prefill 20.4 -> 27.5 t/s, decode 14.0 -> 15.0 t/s
+            k.direct_pin = false;        // A/B: GPU reads over PCIe 10-11 t/s; CPU experts give 14-16
+            k.hip_lds_tb = false;        // A/B: neutral on gfx803
+            k.measured = true;
+            k.source = "RX 570 gfx803 (Polaris, testgpu 28.12.2026): float experts, CPU experts auto, tmax 8, admit 2, w1r/w2p 2/2, scratch 1/32, reserve 32 MiB";
+            break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;
     }
     return k;

@@ -3665,6 +3665,7 @@ void Engine::setup_experts() {
             (void)cudaGetLastError();
         }
         if (cpu_env) thr = std::atoi(cpu_env);
+        if (acfg.cpu_admit > 0) cpu_admit = acfg.cpu_admit;  // measured per-class promotion threshold (Polaris: 2)
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
