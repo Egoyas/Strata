@@ -51,6 +51,7 @@ __global__ void k_combine_peer(const float* __restrict__ y0, const float* __rest
     }
 }
 
+#if !defined(STRATA_USE_HIP)
 // ---- direct mode: mailbox in pinned host memory, flags polled inside kernels ----
 struct Mailbox {
     uint32_t in_flag;  uint32_t pad0[31];   // written by the primary: call number whose inputs are ready
@@ -158,6 +159,8 @@ __global__ void k_pm_combine(Mailbox* mb, const uint32_t* c0, const float* __res
     }
 }
 __global__ void k_pm_inc(uint32_t* c) { *c += 1; }
+#endif  // !STRATA_USE_HIP
+
 
 }  // namespace
 
@@ -257,6 +260,7 @@ bool peer_plan_owner(const Pack& pack, const uint64_t cap[2], double s0, PeerPla
 // ---------------------------------------------------------------------------------------------
 PeerExperts::~PeerExperts() {
     if (!inited_) return;
+#if !defined(STRATA_USE_HIP)
     if (timing_) {  // NCX_PEER_TIME=1 (needs NCX_NO_GRAPH=1): send -> combine time of each layer of the last step
         cudaSetDevice(dev0_);
         cudaDeviceSynchronize();
@@ -285,6 +289,7 @@ PeerExperts::~PeerExperts() {
             }
         }
     }
+#endif  // !STRATA_USE_HIP
     cudaSetDevice(dev1_);
     cudaStreamSynchronize(s1_);
     cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
@@ -309,6 +314,28 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     int ndev = 0;
     PCK(cudaGetDeviceCount(&ndev));
     if (dev1 < 0 || dev1 >= ndev || dev1 == dev0) { err = "peer device " + std::to_string(dev1) + " is not a second visible CUDA device"; return false; }
+#if defined(STRATA_USE_HIP)
+    // HIP: try P2P where the platform allows it (PCIe atomics / same root complex), otherwise the pinned-host staged transport.
+    // gfx803 on Intel hosts reports no P2P, so staged is the normal case there.
+    int h01 = 0, h10 = 0;
+    p2p_ = false;
+    if (cudaDeviceCanAccessPeer(&h01, dev0, dev1) == cudaSuccess && cudaDeviceCanAccessPeer(&h10, dev1, dev0) == cudaSuccess && h01 && h10 && !force_staged) {
+        PCK(cudaSetDevice(dev0));
+        cudaError_t he = cudaDeviceEnablePeerAccess(dev1, 0);
+        if (he == cudaSuccess || he == cudaErrorPeerAccessAlreadyEnabled) {
+            PCK(cudaSetDevice(dev1));
+            he = cudaDeviceEnablePeerAccess(dev0, 0);
+            if (he != cudaSuccess && he != cudaErrorPeerAccessAlreadyEnabled) {
+                cudaSetDevice(dev0);
+                cudaDeviceDisablePeerAccess(dev1);
+                p2p_ = false;
+            }
+        }
+        cudaGetLastError();
+        p2p_ = p2p_ || he == cudaSuccess || he == cudaErrorPeerAccessAlreadyEnabled;
+        PCK(cudaSetDevice(dev0));
+    }
+#else
     int c01 = 0, c10 = 0;
     PCK(cudaDeviceCanAccessPeer(&c01, dev0, dev1));
     PCK(cudaDeviceCanAccessPeer(&c10, dev1, dev0));
@@ -323,6 +350,7 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
         if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) p2p_ = false;
         cudaGetLastError();
     }
+#endif
     sz_ids_ = (size_t)tmax * 10 * 4;
     sz_lat_ = (size_t)tmax * 768 * 2;
     sz_y_ = (size_t)tmax * 10 * 768 * 4;
@@ -354,6 +382,11 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
         PCK(cudaHostAlloc((void**)&h_disp_, sz_ids_ + sz_lat_, cudaHostAllocPortable));
         PCK(cudaHostAlloc((void**)&h_ret_, sz_y_, cudaHostAllocPortable));
     }
+#if defined(STRATA_USE_HIP)
+    // CUDA direct mode uses PTX globaltimer/system-scope flags and graphs; HIP runs the host-staged transport.
+    direct_ = false;
+    timing_ = false;
+#else
     // direct-mode mailbox (pinned, mapped, visible to both cards) and the per-card call counters
     direct_ = !pool;  // pool classification synchronizes the host, so never poll a mailbox
     if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
@@ -369,11 +402,16 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
         PCK(cudaMemset(d_c1_, 0, 4));
         PCK(cudaSetDevice(dev0));
     }
+#endif
     inited_ = true;
     return true;
 }
 
 void PeerExperts::begin_token(int T, float clamp) {
+#if defined(STRATA_USE_HIP)
+    (void)T; (void)clamp;  // HIP: host-staged transport does not need a per-token start
+    return;
+#else
     if (!use_direct(T)) return;
     PCK_FATAL(cudaSetDevice(dev1_));
     Mailbox* mb1 = nullptr;
@@ -398,6 +436,7 @@ void PeerExperts::begin_token(int T, float clamp) {
     }
     PCK_FATAL(cudaGraphLaunch(ge, s1_));
     PCK_FATAL(cudaSetDevice(dev0_));
+#endif
 }
 
 size_t PeerExperts::peer_free_bytes() const {
@@ -535,6 +574,7 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
 
 void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
     const size_t nid = (size_t)T * 10 * 4, nlat = (size_t)T * 768 * 2, ny = (size_t)T * 10 * 768 * 4;
+#if !defined(STRATA_USE_HIP)
     if (use_direct(T)) {
         Mailbox* mb0 = nullptr;
         PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, mb_, 0));
@@ -542,6 +582,7 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
         if (timing_) { if (!tev_[0][slot]) { cudaEventCreate(&tev_[0][slot]); cudaEventCreate(&tev_[1][slot]); } cudaEventRecord(tev_[0][slot], st0); }
         return;
     }
+#endif
     // dev0: hand the inputs over
     if (!p2p_) {
         PCK_FATAL(cudaMemcpyAsync(h_disp_, d_ids0, nid, cudaMemcpyDeviceToHost, st0));
@@ -591,6 +632,7 @@ void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_b
 
 void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                          cudaStream_t st0) {
+#if !defined(STRATA_USE_HIP)
     if (use_direct(T)) {
         Mailbox* mb0 = nullptr;
         PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, mb_, 0));
@@ -599,7 +641,49 @@ void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_
         if (timing_ && tev_[1][slot]) cudaEventRecord(tev_[1][slot], st0);
         return;
     }
+#endif
     PCK_FATAL(cudaStreamWaitEvent(st0, p2p_ ? ev_out_ : ev_yp_, 0));
+    static const int peer_dbg = std::getenv("NCX_PEER_DBG") ? std::atoi(std::getenv("NCX_PEER_DBG")) : 0;
+    static int dbg_layers = 0;  // probe only the first few calls
+    if (peer_dbg && dbg_layers < 2) {
+        cudaStreamSynchronize(st0);
+        const size_t nyp = (size_t)T * 10 * 768;
+        std::vector<float> yp(nyp), y0(nyp);
+        std::vector<int32_t> ids((size_t)T * 10);
+        std::vector<uint8_t> own((size_t)n_exp_);
+        cudaMemcpy(yp.data(), d_yp0_, nyp * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(y0.data(), xs0.y, nyp * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ids.data(), d_ids0, ids.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(own.data(), d_own1_ + (size_t)slot * n_exp_, own.size(), cudaMemcpyDeviceToHost);
+        int nan_yp = 0, nan_y0 = 0, nz_yp = 0, nz_y0 = 0;
+        for (size_t i = 0; i < nyp; ++i) {
+            if (std::isnan(yp[i]) || std::isinf(yp[i])) ++nan_yp;
+            if (std::isnan(y0[i]) || std::isinf(y0[i])) ++nan_y0;
+            if (yp[i] == 0.f) ++nz_yp;
+            if (y0[i] == 0.f) ++nz_y0;
+        }
+        int n_peer = 0, peer_unset = 0;
+        for (int p = 0; p < T * 10; ++p) {
+            if (ids[(size_t)p] < 0 || ids[(size_t)p] >= n_exp_) { peer_unset++; continue; }
+            if (own[(size_t)ids[(size_t)p]]) ++n_peer;
+        }
+        std::fprintf(stderr, "[peer-dbg] slot %d T %d: ids[0..9] %d %d %d %d %d %d %d %d %d %d; peer pairs %d, bad ids %d; yp nan/inf %d zero %.3f | y0 nan/inf %d zero %.3f\n",
+                     slot, T, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8], ids[9], n_peer, peer_unset,
+                     nan_yp, (double)nz_yp / (double)std::max<size_t>(1, nyp), nan_y0, (double)nz_y0 / (double)std::max<size_t>(1, nyp));
+        std::fprintf(stderr, "[peer-dbg] yp row0: %.4f %.4f %.4f | y0 row0: %.4f %.4f %.4f\n", yp[0], yp[1], yp[2], y0[0], y0[1], y0[2]);
+        // descriptor of the first peer-owned pair: base must sit inside the peer shard
+        for (int p = 0; p < T * 10; ++p) {
+            const int e = ids[(size_t)p];
+            if (e < 0 || e >= n_exp_ || !own[(size_t)e]) continue;
+            ExpDesc dsc;
+            cudaMemcpy(&dsc, d_tab1_ + (size_t)slot * n_exp_ + e, sizeof(ExpDesc), cudaMemcpyDeviceToHost);
+            const long long off = (const uint8_t*)dsc.base - (const uint8_t*)d_sec1_;
+            std::fprintf(stderr, "[peer-dbg] slot %d pair %d expert %d: base_off %lld (shard %.2f GiB), w2off %u, c1 %d c2 %d flags %u\n",
+                         slot, p, e, off, shard_bytes_[1] / 1073741824.0, dsc.w2off, (int)dsc.c1, (int)dsc.c2, (unsigned)dsc.flags);
+            break;
+        }
+        ++dbg_layers;
+    }
     k_combine_peer<<<T, 256, 0, st0>>>(xs0.y, d_yp0_, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_out);
     PCK_FATAL(cudaEventRecord(ev_merge_, st0));
     merge_recorded_ = true;
