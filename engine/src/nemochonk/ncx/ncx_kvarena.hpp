@@ -8,8 +8,13 @@
 #if defined(STRATA_USE_HIP)
 // AMD: the CUDA driver VMM API is not available. HIP builds use ncx_elastic_hip.hpp (ElasticBuf, NCX_ELASTIC_KV=1, self-tested: off where the chunks alias,
 // i.e. TheRock 10.2 on Windows); this stub keeps the engine code that talks to a KvArena compiling and always reports "unavailable".
+#include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 namespace ncx {
 class KvArena {
 public:
@@ -24,15 +29,77 @@ public:
     size_t bytes_needed(size_t) const { return 0; }
 };
 
+// HIP/VMM elastic expert pool: same trim/grow contract as the CUDA PoolArena (used with NCX_ELASTIC_POOL=1).
 class PoolArena {
 public:
-    bool init(int, size_t, size_t = 0) { return false; }
-    uint8_t* base() const { return nullptr; }
-    size_t mapped_bytes() const { return 0; }
-    size_t reserved_bytes() const { return 0; }
-    size_t trim_to(size_t) { return 0; }
-    size_t grow_to(size_t) { return 0; }
-    void release_all() {}
+    ~PoolArena() { release_all(); }
+    bool init(int dev, size_t bytes, size_t chunk_hint = 16ull << 20) {
+        release_all();
+        if (bytes == 0) return false;
+        dev_ = dev;
+        prop_ = {};
+        prop_.type = hipMemAllocationTypePinned;
+        prop_.location.type = hipMemLocationTypeDevice;
+        prop_.location.id = dev;
+        if (hipMemGetAllocationGranularity(&gran_, &prop_, hipMemAllocationGranularityMinimum) != hipSuccess || gran_ == 0) return false;
+        chunk_ = round_up(std::max(gran_, chunk_hint));
+        reserved_ = round_up(bytes);
+        void* p = nullptr;
+        if (hipMemAddressReserve(&p, reserved_, 0, nullptr, 0) != hipSuccess) { reserved_ = 0; return false; }
+        base_ = static_cast<uint8_t*>(p);
+        if (grow_to(bytes) < bytes) { release_all(); return false; }
+        return true;
+    }
+    uint8_t* base() const { return base_; }
+    size_t mapped_bytes() const { return mapped_; }
+    size_t reserved_bytes() const { return reserved_; }
+    size_t grow_to(size_t target_bytes) {
+        if (!base_) return 0;
+        const size_t target = std::min(reserved_, round_up(target_bytes));
+        while (mapped_ < target) {
+            const size_t add = std::min(chunk_, target - mapped_);
+            hipMemGenericAllocationHandle_t h = nullptr;
+            if (hipMemCreate(&h, add, &prop_, 0) != hipSuccess) break;
+            if (hipMemMap(base_ + mapped_, add, 0, h, 0) != hipSuccess) { hipMemRelease(h); break; }
+            hipMemAccessDesc acc = {};
+            acc.location = prop_.location;
+            acc.flags = hipMemAccessFlagsProtReadWrite;
+            if (hipMemSetAccess(base_ + mapped_, add, &acc, 1) != hipSuccess) { hipMemUnmap(base_ + mapped_, add); hipMemRelease(h); break; }
+            chunks_.push_back({h, mapped_, add});
+            mapped_ += add;
+        }
+        return mapped_;
+    }
+    size_t trim_to(size_t keep_bytes) {
+        if (!base_) return 0;
+        const size_t keep = round_up(keep_bytes);
+        size_t freed = 0;
+        while (!chunks_.empty() && chunks_.back().off >= keep) {
+            const Chunk c = chunks_.back();
+            chunks_.pop_back();
+            hipMemUnmap(base_ + c.off, c.size);
+            hipMemRelease(c.h);
+            mapped_ = c.off;
+            freed += c.size;
+        }
+        return freed;
+    }
+    void release_all() {
+        if (!base_) return;
+        trim_to(0);
+        hipMemAddressFree(base_, reserved_);
+        base_ = nullptr;
+        reserved_ = mapped_ = 0;
+        chunks_.clear();
+    }
+private:
+    struct Chunk { hipMemGenericAllocationHandle_t h; size_t off, size; };
+    size_t round_up(size_t n) const { return (n + gran_ - 1) / gran_ * gran_; }
+    int dev_ = 0;
+    uint8_t* base_ = nullptr;
+    size_t gran_ = 0, chunk_ = 0, reserved_ = 0, mapped_ = 0;
+    hipMemAllocationProp prop_ = {};
+    std::vector<Chunk> chunks_;
 };
 }  // namespace ncx
 #else

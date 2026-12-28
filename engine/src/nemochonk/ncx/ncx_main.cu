@@ -459,6 +459,15 @@ static bool want_elastic_kv_budget(double budget_gib, int ctx) {
 #endif
 }
 
+static bool hip_elastic_pool_enabled() {
+#if defined(STRATA_USE_HIP)
+    const char* v = std::getenv("NCX_ELASTIC_POOL");
+    return v && std::atoi(v) != 0;
+#else
+    return false;
+#endif
+}
+
 struct Engine;
 static Engine* g_prof_engine = nullptr;
 struct Engine {
@@ -1007,8 +1016,32 @@ struct Engine {
         if (!elastic_kv) return;
         // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
         const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
+        const size_t ch = ncx::ElasticBuf::chunk_size();
+        size_t need_bytes = 0;
         for (size_t i = 0; i < ekv.size(); ++i) {
-            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+            const size_t target = std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes());
+            const size_t want = std::min(ekv[i].reserved_bytes(), ((target + ch - 1) / ch) * ch);
+            if (want > ekv[i].mapped_bytes()) need_bytes += want - ekv[i].mapped_bytes();
+        }
+        if (need_bytes > 0 && pool_elastic && !pp_on) {
+            const size_t margin = 128ull << 20;
+            size_t fb = 0, tb = 0;
+            ncx_mem_info(&fb, &tb);
+            if (fb < need_bytes + margin) shrink_hot_pool_for_kv(need_bytes + margin - fb);
+        }
+        auto do_ensure = [&]() -> bool {
+            for (size_t i = 0; i < ekv.size(); ++i)
+                if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) return false;
+            return true;
+        };
+        if (!do_ensure()) {
+            if (pool_elastic && !pp_on) {
+                shrink_hot_pool_for_kv(need_bytes + (256ull << 20));
+                if (!do_ensure()) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+            } else {
+                std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m);
+                std::exit(2);
+            }
         }
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
@@ -2345,7 +2378,8 @@ void Engine::setup_experts() {
     size_t ekv_hold = 0;
 #if defined(STRATA_USE_HIP)
     // When HIP elastic KV is active, reserve room for KV growth so the expert pool never steals 100% of VRAM and OOMs kv_ensure().
-    if (elastic_kv && !ekv.empty()) {
+    // With NCX_ELASTIC_POOL=1 the expert pool itself is VMM-backed and its tail is trimmed as KV grows, so no upfront hold is needed.
+    if (elastic_kv && !ekv.empty() && !hip_elastic_pool_enabled()) {
         size_t ekv_res = 0;
         for (const auto& b : ekv) ekv_res += b.reserved_bytes();
         const size_t free_est = std::min(budget_total > used_now ? budget_total - used_now : 0, fb);
@@ -2757,7 +2791,12 @@ void Engine::setup_experts() {
     for (int attempt = 0; attempt < 8; ++attempt) {
         const int neq = (int)std::min<size_t>(total_experts, pool_bytes / tier.slot_bytes);
         if (neq < MIN_POOL_SLOTS) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots; minimum %d)\n", neq, MIN_POOL_SLOTS); std::exit(6); }
-        if (kv_elastic && pool_arena.init(0, pool_bytes)) {
+#if defined(STRATA_USE_HIP)
+        const bool use_pool_vmm = kv_elastic || (elastic_kv && hip_elastic_pool_enabled());
+#else
+        const bool use_pool_vmm = kv_elastic;
+#endif
+        if (use_pool_vmm && pool_arena.init(0, pool_bytes)) {
             pool_elastic = true;
             tier.d_pool = pool_arena.base();
             pool_bytes = pool_arena.mapped_bytes();
@@ -4902,7 +4941,7 @@ void Engine::reset() {
     }
     CK(cudaStreamSynchronize(st));
     kv_trim();
-    if (kv_elastic) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
+    if (kv_elastic || pool_elastic) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
         const size_t before = kv_arena.mapped_bytes();
         kv_arena.shrink(0);
         kv_logged = 0;
