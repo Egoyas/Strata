@@ -1122,7 +1122,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             const size_t local_exp = e.pack.experts.size() > (size_t)e.peer_expert_count ? (e.pack.experts.size() - (size_t)e.peer_expert_count) : 1;
             const bool peer_shrunk = e.peer_pool && (size_t)e.tier.nhot_active * 4 < local_exp;
-            S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp && !peer_shrunk;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
+            static const bool mtp_peer_ok = [] { const char* v = std::getenv("NCX_MTP_PEER"); return v && std::atoi(v) != 0; }();
+            S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp && (!peer_shrunk || mtp_peer_ok);  // the MTP cells are filled during prefill and checkpointed (sp-draft)
             S.cfg.rho0 = e.acfg.spec_rho0;
             S.cfg.max_t = e.acfg.spec_max_t;
             std::vector<int> pred;
