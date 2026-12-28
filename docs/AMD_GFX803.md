@@ -138,8 +138,19 @@ NemoChonk IQ2_XS/Compact/Ultra, 1 GPU + 4 CPU threads, KV q8_0):
 
 Measured (NemoChonk-Nano-95B-A7B GSQ-RCO-IQ2_XS 28.95 GiB, ctx 128K, KV q8_0): **26.36 prefill /
 14.82 decode t/s** with the tuned preset, **26.21 / 14.26 t/s** with only `--kv q8_0 --ram-gib 28.94`
-(profile defaults); quality suite 23/23. The 2-GPU peer-POOL path (`--peer-device 1 --peer-pool`) is
-not usable on this port yet: it is fast (36.7/22.8 t/s) but returns token 0 on the GGUF IQ build.
+(profile defaults); quality suite 23/23.
+
+**Two-GPU peer pool** (`--peer-device 1 --peer-pool`, `NCX_PEER_POOL=1`, `HIP_VISIBLE_DEVICES=0,1`)
+works on this port for GGUF IQ packs: GPU1 holds a 7.35 GiB expert shard, GPU0 keeps its pool, the
+rows travel over pinned-host staging (no P2P on this Intel host). Measured at 128K: **29.0 prefill /
+14.7 decode t/s** (line protocol; single card 26.4 / 14.8) and **22.6 / 11.3 t/s** through Control
+(single card 16.2 / 10.0). Quality 23/23; output tokens match the single-card run.
+
+The peer path used to return token 0 on GGUF IQ packs: `PeerExperts::dispatch` launched the IQ
+kernels before the engine had set the layer's codec pair (`set_gguf_iq_layer_codes`), so GPU1 decoded
+the layer with the *previous* layer's IQ codec (GSQ-RCO packs mix IQ2_XXS / IQ2_XS / IQ1_M across
+layers). The fix sets the codes in `Engine::forward` right before `peer->dispatch`; `NCX_PEER_DBG=1`
+prints the first two peer layers (pair counts, NaN counts of the landing rows, descriptor offsets).
 
 ## Limits
 
