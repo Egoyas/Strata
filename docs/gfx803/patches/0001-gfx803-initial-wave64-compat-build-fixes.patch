@@ -1,4 +1,4 @@
-From 83c85576f75c278ad1d4cb31037b9eafec714a8d Mon Sep 17 00:00:00 2001
+From 966862cdf0b840c9e05208e9892f853ef944e730 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Thu, 17 Dec 2026 11:50:57 +0300
@@ -10,10 +10,10 @@ Subject: [PATCH 1/9] gfx803: initial wave64 compat build fixes
  2 files changed, 29 insertions(+), 5 deletions(-)
 
 diff --git a/engine/cmake/backends/hip.cmake b/engine/cmake/backends/hip.cmake
-index 5d89e606a..7893f018c 100644
+index 2e90c6fa8..d44e9d064 100644
 --- a/engine/cmake/backends/hip.cmake
 +++ b/engine/cmake/backends/hip.cmake
-@@ -15,6 +15,11 @@ macro(strata_hip_gfx906_toolchain)
+@@ -20,6 +20,11 @@ macro(strata_hip_gfx906_toolchain)
    target_link_libraries(CUDA::cudart INTERFACE hip::host)
    target_compile_definitions(CUDA::cudart INTERFACE STRATA_HIP_GFX906=1 __HIP_PLATFORM_AMD__=1)
    target_include_directories(CUDA::cudart BEFORE INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
@@ -26,7 +26,7 @@ index 5d89e606a..7893f018c 100644
    target_link_libraries(CUDA::cublas INTERFACE roc::hipblas CUDA::cudart)
    set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
 diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
-index 32c1c6c7d..c113c5930 100644
+index 581cd375f..1c163874c 100644
 --- a/engine/include/strata/platform/hip_compat/strata_hip.h
 +++ b/engine/include/strata/platform/hip_compat/strata_hip.h
 @@ -27,6 +27,10 @@
@@ -39,8 +39,8 @@ index 32c1c6c7d..c113c5930 100644
 +#define cudaErrorNotSupported hipErrorNotSupported
  #define cudaErrorMemoryAllocation hipErrorOutOfMemory
  #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
- #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
-@@ -45,6 +49,7 @@
+ #define cudaErrorInvalidConfiguration hipErrorInvalidConfiguration
+@@ -52,6 +56,7 @@
  #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
  #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
  #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
@@ -48,7 +48,7 @@ index 32c1c6c7d..c113c5930 100644
  #define cudaStreamCaptureStatus hipStreamCaptureStatus
  #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
  #define cudaStreamCaptureStatusActive hipStreamCaptureStatusActive
-@@ -69,6 +74,11 @@
+@@ -76,6 +81,11 @@
  // counterpart constant, so spell it out (the carveout attribute takes an int percentage).
  #define cudaSharedmemCarveoutMaxShared 100
  #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
@@ -60,7 +60,7 @@ index 32c1c6c7d..c113c5930 100644
  #define cudaDevAttrClockRate hipDeviceAttributeClockRate
  #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
  #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
-@@ -96,6 +106,11 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
+@@ -115,6 +125,11 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
  #define cudaDeviceGetAttribute strata_device_get_attribute
  #define cudaDeviceSynchronize hipDeviceSynchronize
  #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
@@ -72,7 +72,7 @@ index 32c1c6c7d..c113c5930 100644
  #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
  #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
  #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
-@@ -112,6 +127,7 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
+@@ -131,6 +146,7 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
  #define cudaMemcpy2DAsync hipMemcpy2DAsync
  #define cudaMemset hipMemset
  #define cudaMemsetAsync hipMemsetAsync
@@ -80,7 +80,7 @@ index 32c1c6c7d..c113c5930 100644
  // Mapped host memory is how the GPU and the CPU talk inside a running graph (the doorbells, the CPU experts'
  // results, the verify flags): a kernel spins on a word the CPU writes, and the CPU on a word the kernel writes.
  // On AMD that needs FINE-GRAINED (coherent) memory - coarse-grained host memory may sit in the GPU's L2 for the
-@@ -215,20 +231,23 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
+@@ -234,20 +250,23 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
  #define STRATA_SHFL_W_I(d, a, b, ...) b
  #define STRATA_SHFL_W_GIVEN(w) (w)
  #define STRATA_SHFL_W_DEFAULT(...) 32

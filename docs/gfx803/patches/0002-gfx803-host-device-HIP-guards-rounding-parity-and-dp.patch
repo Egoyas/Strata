@@ -1,4 +1,4 @@
-From 8128e79d62b014a1a4c52dcac03d522d0032e98c Mon Sep 17 00:00:00 2001
+From d8143b961c50a6932829147166f530f655c2c17d Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Thu, 17 Dec 2026 16:45:09 +0300
@@ -31,10 +31,10 @@ index 020a99092..3cb06635c 100644
  #else
      return true;
 diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
-index c113c5930..370e23c0b 100644
+index 1c163874c..8c1fb375e 100644
 --- a/engine/include/strata/platform/hip_compat/strata_hip.h
 +++ b/engine/include/strata/platform/hip_compat/strata_hip.h
-@@ -265,9 +265,21 @@ static __device__ __forceinline__ int strata_dp4a(int a, int b, int c) {
+@@ -284,9 +284,21 @@ static __device__ __forceinline__ int strata_dp4a(int a, int b, int c) {
  #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__GFX11__) || defined(__GFX12__)
      return __builtin_amdgcn_sdot4(a, b, c, false);
  #else
@@ -60,10 +60,10 @@ index c113c5930..370e23c0b 100644
  }
  static __device__ __forceinline__ unsigned int strata_dp4a(unsigned int a, unsigned int b, unsigned int c) {
 diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
-index 28d0619ff..5eea1c3c0 100644
+index a4b5a4c8e..f465e753a 100644
 --- a/engine/src/core/layer.cpp
 +++ b/engine/src/core/layer.cpp
-@@ -763,7 +763,10 @@ bool kv_host_lazy_env() {
+@@ -764,7 +764,10 @@ bool kv_host_lazy_env() {
      const char* e = std::getenv("STRATA_KV_HOST_LAZY");
      if (e != nullptr && e[0] != '\0') {
          if (e[0] != '1') return false;
@@ -75,7 +75,7 @@ index 28d0619ff..5eea1c3c0 100644
          return true;
  #else
          static bool warned = false;
-@@ -774,7 +777,9 @@ bool kv_host_lazy_env() {
+@@ -775,7 +778,9 @@ bool kv_host_lazy_env() {
          return false;
  #endif
      }
@@ -87,10 +87,10 @@ index 28d0619ff..5eea1c3c0 100644
  #else
      return false;
 diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
-index c78302881..f8a204979 100644
+index 09d37bdb2..a400eb18a 100644
 --- a/engine/src/core/mtp.cpp
 +++ b/engine/src/core/mtp.cpp
-@@ -1797,7 +1797,7 @@ bool mtp_fuse_head_gr_on() {
+@@ -1813,7 +1813,7 @@ bool mtp_fuse_head_gr_on() {
  }
  
  bool mtp_head_mix_multi_on() {
@@ -99,7 +99,7 @@ index c78302881..f8a204979 100644
      static const bool on = [] {
          const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in (=1); the gfx12 table sets it
          if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
-@@ -2095,7 +2095,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+@@ -2111,7 +2111,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
          // too) and writes shared_ and its xq_ scratch: a branch beside the router and the routed experts, joined before
          // the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
          static const bool branch_on = [] {
@@ -108,7 +108,7 @@ index c78302881..f8a204979 100644
              return false;
  #else
              const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
-@@ -2722,7 +2722,7 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
+@@ -2738,7 +2738,7 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
  static bool prefill_per_group_sync() {
      static const bool v = [] {
          if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
@@ -117,7 +117,7 @@ index c78302881..f8a204979 100644
          return true;
  #else
          return false;
-@@ -3975,7 +3975,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
+@@ -3999,7 +3999,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
          const bool fuse_head_gr = mtp_fuse_head_gr_on() && strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr);
          const bool head_mix_multi_on = mtp_head_mix_multi_on();
          static const bool branch_on = [] {
@@ -127,10 +127,10 @@ index c78302881..f8a204979 100644
  #else
              const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
 diff --git a/engine/src/core/native_head.cpp b/engine/src/core/native_head.cpp
-index 98fe4a851..3c889f9a8 100644
+index a59144a54..ab54893b8 100644
 --- a/engine/src/core/native_head.cpp
 +++ b/engine/src/core/native_head.cpp
-@@ -158,7 +158,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
+@@ -225,7 +225,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
          int dev0 = -1;
          if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
          const bool ask_host = std::getenv("STRATA_HEAD_HOST") != nullptr;
@@ -153,10 +153,10 @@ index 7d49b26da..e44119ae7 100644
      if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
      cudaGetLastError();
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
-index 100fc56f0..7b19cc31e 100644
+index 34cf10647..88d83a5d1 100644
 --- a/engine/src/core/verify.cpp
 +++ b/engine/src/core/verify.cpp
-@@ -606,7 +606,7 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit &&
+@@ -612,7 +612,7 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit &&
  bool sh_stream_on() {
      static const bool on = [] {
          if (const char* v = std::getenv("STRATA_SH_STREAM")) return v[0] != '0';
@@ -165,7 +165,7 @@ index 100fc56f0..7b19cc31e 100644
          return false;
  #else
          return true;
-@@ -626,7 +626,7 @@ bool sh_stream_on() {
+@@ -632,7 +632,7 @@ bool sh_stream_on() {
  int early_ple_flag_mode() {
      static const int mode = [] {
          if (const char* v = std::getenv("STRATA_VERIFY_EARLY_PLE_FLAG")) return std::atoi(v) < 0 ? 0 : std::min(2, std::atoi(v));
@@ -174,7 +174,7 @@ index 100fc56f0..7b19cc31e 100644
          return 2;
  #else
          return 0;
-@@ -641,7 +641,7 @@ int early_ple_flag_mode() {
+@@ -647,7 +647,7 @@ int early_ple_flag_mode() {
  // The head's hyper-connection read for the window's tokens in one launch set (CUDA; HIP: opt-in STRATA_HEAD_MIX_MULTI=1, which the
  // gfx12 table sets; =0 keeps gr_read per token): bitwise the same sums.
  bool head_mix_multi_enabled() {
@@ -183,7 +183,7 @@ index 100fc56f0..7b19cc31e 100644
      static const bool on = [] {
          const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
          if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
-@@ -751,7 +751,7 @@ bool zero_copy_combine_on() {
+@@ -757,7 +757,7 @@ bool zero_copy_combine_on() {
  }
  
  bool one_token_self_commit() {
@@ -192,7 +192,7 @@ index 100fc56f0..7b19cc31e 100644
      static const bool on = [] {
          const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1), or STRATA_HALO_Q4=1 on gfx1151
          if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
-@@ -2982,7 +2982,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -3002,7 +3002,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
          // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
          // forces it off / on
          auto quant_in = [&](const float* x, int n_in) {
@@ -216,10 +216,10 @@ index 776bd666e..88dd65b9c 100644
      if constexpr (GATED) {
          // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added
 diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
-index 2de631633..c8a9d9858 100644
+index dce36dc3c..4495fbec0 100644
 --- a/engine/src/prefill/kernels.cu
 +++ b/engine/src/prefill/kernels.cu
-@@ -3315,6 +3315,13 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
+@@ -3719,6 +3719,13 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
  // gdn_out_norm_kernel's body over a grid-stride walk of the (token, head) rows: the old kernel launched a 128-thread
  // block per row (T * 48 blocks; ~45 GB/s on the 8060S).  The same code per row (the same compiled arithmetic: a wave
  // per row with four values per lane rounded differently in its first xor step).
@@ -233,7 +233,7 @@ index 2de631633..c8a9d9858 100644
  template <bool WY>
  __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                                float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
-@@ -3326,9 +3333,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
+@@ -3730,9 +3737,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
          const float oc = y[at];
          // (warp_sum as the compiler built it: the first xor step adds the partner's rounded square to an unrounded own
          // one, an fma; spelled out so neither instance's contraction can differ)
@@ -244,7 +244,7 @@ index 2de631633..c8a9d9858 100644
          __syncthreads();                               // the previous row's sums are read
          if ((col & 31) == 0) wsum[col >> 5] = sp;
          __syncthreads();
-@@ -3815,7 +3820,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
+@@ -4219,7 +4224,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
      const int head = blockIdx.y, col = threadIdx.x;
      const size_t at = (size_t) t * HV * S + (size_t) head * S + col;
      const float oc = y[at];

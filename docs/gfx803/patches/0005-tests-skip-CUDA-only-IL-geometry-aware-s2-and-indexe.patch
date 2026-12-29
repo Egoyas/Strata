@@ -1,4 +1,4 @@
-From 692c68402e69fba3218816e4e6ad55267e35a83d Mon Sep 17 00:00:00 2001
+From c2032cdd36d4587422ccb53f41e81175fac281aa Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Thu, 17 Dec 2026 21:30:22 +0300
@@ -13,10 +13,10 @@ Subject: [PATCH 5/9] tests: skip CUDA-only IL, geometry-aware s2 and
  4 files changed, 43 insertions(+), 24 deletions(-)
 
 diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
-index 699a8c90c..1eb4bfdda 100644
+index e47c6f4a7..d84b7cb9d 100644
 --- a/engine/cmake/strata_gpu_engine.cmake
 +++ b/engine/cmake/strata_gpu_engine.cmake
-@@ -924,6 +924,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+@@ -925,6 +925,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
      # native_mmvq for every type, shape, T and rows choice
      add_test(NAME mmvq_il_parity_pf COMMAND mmvq_il_parity --pf 0,2,3,4,5,6)
      set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
