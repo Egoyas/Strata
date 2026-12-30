@@ -1,4 +1,4 @@
-From 41a1dc9694b9628ec77a3fb31ae7204b474bef61 Mon Sep 17 00:00:00 2001
+From 0bedcd8aa99b87096be8ec835a551f3c34b29bc5 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Fri, 25 Dec 2026 12:55:49 +0300
@@ -10,10 +10,10 @@ Subject: [PATCH 9/9] gfx803: hip_compat maps cudaPointerAttributes (0.2.42
  1 file changed, 1 insertion(+)
 
 diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
-index 68bb3f440..2ef4f3d01 100644
+index 830d5ba03..a8a4bf9ed 100644
 --- a/engine/include/strata/platform/hip_compat/strata_hip.h
 +++ b/engine/include/strata/platform/hip_compat/strata_hip.h
-@@ -111,6 +111,7 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
+@@ -130,6 +130,7 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
  #define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
  #define cudaGetSymbolAddress hipGetSymbolAddress
  #define cudaPointerGetAttributes hipPointerGetAttributes

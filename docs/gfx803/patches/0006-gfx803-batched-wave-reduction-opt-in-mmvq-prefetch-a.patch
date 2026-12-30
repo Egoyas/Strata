@@ -1,4 +1,4 @@
-From 5bc8faca15aad04f4452eabf6c38f54fa7e1ba99 Mon Sep 17 00:00:00 2001
+From 74242b7dcab02a4fc0b1aeeddf21122009ce8148 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
  =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
 Date: Thu, 17 Dec 2026 22:40:19 +0300
@@ -11,10 +11,10 @@ Subject: [PATCH 6/9] gfx803: batched wave reduction, opt-in mmvq prefetch and
  2 files changed, 110 insertions(+), 37 deletions(-)
 
 diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
-index 494e1f409..b3cbc2ee3 100644
+index f6155c32f..db6bf002a 100644
 --- a/engine/src/kernels/cuda/fused_gr.cu
 +++ b/engine/src/kernels/cuda/fused_gr.cu
-@@ -2240,34 +2240,43 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
+@@ -2288,34 +2288,43 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
  // is 8 wavefronts = 8 rows of one K-slice of 2048 (the slice of every token's xn staged in LDS once), 41 x 5
  // blocks, and a second kernel adds the 5 slice sums in a fixed order and runs the epilogue.  A token's result does
  // not depend on how many tokens share the window (each column is reduced on its own).
@@ -69,7 +69,7 @@ index 494e1f409..b3cbc2ee3 100644
      }
      __syncthreads();
      if (!active) return;
-@@ -2275,11 +2284,11 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
+@@ -2323,11 +2332,11 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
  #pragma unroll
      for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
  #pragma unroll
@@ -83,7 +83,7 @@ index 494e1f409..b3cbc2ee3 100644
      }
  #pragma unroll
      for (int k = 0; k < kFusedGrMaxT; ++k) {
-@@ -2290,7 +2299,9 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
+@@ -2338,7 +2347,9 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
          if (lane == 0) part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + (inject_block ? LR + row : row)] = v;
      }
  }
@@ -93,7 +93,7 @@ index 494e1f409..b3cbc2ee3 100644
      const float* part = g_gr_part;
      const int i = blockIdx.x * blockDim.x + threadIdx.x;
      const int k = i / GS_ROWS, r = i - k * GS_ROWS;
-@@ -2299,7 +2310,7 @@ __global__ void gr_down_finish_kernel(GrMulti m) {
+@@ -2347,7 +2358,7 @@ __global__ void gr_down_finish_kernel(GrMulti m) {
      if (inject && m.a[0].w_inject == nullptr) return;
      float s = 0.0f;
  #pragma unroll
@@ -102,7 +102,7 @@ index 494e1f409..b3cbc2ee3 100644
      if (inject) {
          m.a[k].inject_out[r - LR] = s;
      } else {
-@@ -6695,9 +6706,21 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
+@@ -9477,9 +9488,21 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
          if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);
          else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
          if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
@@ -128,10 +128,10 @@ index 494e1f409..b3cbc2ee3 100644
          if (fast) gr_up_fast_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
          else gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
 diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
-index aa663c198..d11be6a4f 100644
+index 112caf674..6fa965782 100644
 --- a/engine/src/kernels/cuda/native_mmvq.cu
 +++ b/engine/src/kernels/cuda/native_mmvq.cu
-@@ -3680,7 +3680,13 @@ void launch_check() {
+@@ -3717,7 +3717,13 @@ void launch_check() {
  // 2 KB row spent most of its time being launched and joined.  The SAME kernel serves every column count 1..8, so a
  // column's sums do not depend on how many columns (verify tokens) ride along.  STRATA_MMVQ_WAVE=0: the CUDA layout.
  bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
@@ -146,7 +146,7 @@ index aa663c198..d11be6a4f 100644
  __launch_bounds__(256)
  __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                          float* __restrict__ y, int n_in, int n_out) {
-@@ -3693,36 +3699,77 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
+@@ -3730,36 +3736,77 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
      const int x_stride = n_in / Q8K;
      const int kqs = F::kqs(lane);
      float tmp[NCOLS][R] = {};
@@ -240,7 +240,7 @@ index aa663c198..d11be6a4f 100644
      static const int g_wave_r = [] {
          const char* v = std::getenv("STRATA_MMVQ_WAVE_R");
          const int r = v != nullptr ? std::atoi(v) : 1;
-@@ -3736,13 +3783,16 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in,
+@@ -3773,13 +3820,16 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in,
      const int rows = (g_wave_r > 1 && n_out >= g_wave_r_minout) ? g_wave_r : 1;
      if (rows == 4) {
          const unsigned blocks = unsigned((std::size_t(n_out) + 4 * 4 - 1) / (4 * 4));

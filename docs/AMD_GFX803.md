@@ -1,7 +1,7 @@
 ﻿# gfx803 (Polaris: RX 470/480/570/580/590): wave64 port, built from source
 
 This is a **community port**, not part of upstream Strata. It was built and measured on one machine:
-2x AMD RX 570 8 GB (a single card is experimental, see Limits), 61 GB RAM, Intel i3-7100, Linux. The engine is 0.2.44 (the port is rebased onto it; build and parity were re-run on it). Upstream maintainers do
+2x AMD RX 570 8 GB (a single card is experimental, see Limits), 61 GB RAM, Intel i3-7100, Linux. The engine is 0.2.46 (the port is rebased onto it; build and parity were re-run on it). Upstream maintainers do
 not test gfx803; upstream's HIP backend refuses the card (`gfx803` is not in its architecture list,
 and the runtime rejects wave64). This branch carries the changes that make the wave64 gfx906 path
 compile and run on gfx803. RX 580 and the other Polaris cards share the architecture; only the RX 570 was run.
@@ -23,8 +23,9 @@ dot4/WMMA/packed-FP16 hardware, so expect modest speeds (see [Measurements](#mea
 | --- | --- | --- |
 | Qwen4-35B-A3B UD-Q4_K_M | GGUF trunk40 + pack + PLE shard2, 2 GPUs + MTP | The tested route. Context up to 128K (131,072) measured. |
 | Qwen4-35B-A3B, `.strata` Compact v3 | Q4S on the main route, 128K | Parity 4/4 at 0 ULP (`q4s_parity`, `q4s_layout_cpu_test`). Decode is slower than GGUF; prefill is faster. |
+| Muse-Glimmer 1.5 30B (Q8_0) | `strata-glimmer` standalone HIP lane, 2 GPUs + CPU FFN | Unmodified upstream HIP lane runs on gfx803. Needs both cards; 27.58 GiB Q8_0 weights with 12.0 GiB of FFN in RAM. Decode 0.9 tok/s. BF16 also runs (0.27 tok/s). Details below. |
 
-Everything below uses Qwen4-35B-A3B on that machine. Nothing else was run.
+Everything below uses Qwen4-35B-A3B on that machine unless a section says otherwise.
 
 ## Build
 
@@ -50,7 +51,7 @@ The parity suite needs its test binaries: `cmake --build build-gfx803 --target m
 STRATA_SRC=$PWD MODELS_DIR=$PWD/models bash docs/gfx803/scripts/build-in-image.sh
 ```
 
-Clone the `gfx803-0244` branch and build from it; the tag `gfx803-port-0244` only marks the code-only state
+Clone the `gfx803-0246` branch and build from it; the tag `gfx803-port-0246` only marks the code-only state
 that the patch series below is generated from. Helper scripts live in
 [docs/gfx803/scripts](gfx803/scripts) and a ready server config in [docs/gfx803/qwen4-gfx803.json](gfx803/qwen4-gfx803.json).
 The nine code commits are also published as a patch series under
@@ -118,6 +119,58 @@ Soak, 30 minutes / 411 real chat requests: 0 errors, decode median 20.5 tok/s, p
 `.strata` Compact v3 (Q4S), context 4K: prefill 108 tok/s against 68 for GGUF (about 1.6x faster);
 decode 18.5-19.5 tok/s on lists, 14.1-14.4 on prose and 9-10 on short answers (slower than GGUF).
 
+## Muse-Glimmer 1.5 30B (Q8_0 and BF16)
+
+The third family of this port. Upstream already ships a **HIP lane** for `strata-glimmer`
+(`engine/src/glimmer/hip`, wave32 RDNA2/3/3.5/4). On gfx803 it needs **no code changes**: the arch macros
+(`GLIMMER_HIP_IS_GFX12/11/103`) are all zero, so WMMA/fdot2/DPP paths compile out, `dp4a` falls back to the
+software loop, and the portable split-KV attention / dense fallback GEMMs are used. Verified on the Q8_0
+build and on the BF16 build; the port is a build + runtime verification, not a patch.
+
+Build (standalone, no CUDA compiler needed):
+
+```sh
+cmake -S engine/src/glimmer -B build-glimmer-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_ARCHITECTURES=gfx803 -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DSTRATA_ENABLE_SYCL=OFF -DSTRATA_BUILD_TESTS=OFF
+cmake --build build-glimmer-hip --target strata-glimmer -j8
+```
+
+Run (recommended: `Muse-Glimmer-1.5-30B-Q8_0.gguf`, 29,612,982,336 bytes, 27.58 GiB):
+
+```sh
+strata-glimmer --serve --model /models/glimmer/Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --ctx 8192 --gpus 2 --parallel 1 --kv q8_0
+```
+
+**Both cards are mandatory.** One 8 GB card cannot hold the non-FFN weights of 52 layers (~25 GiB of
+attention/embeddings), so a 1-GPU start dies with `FAIL cudaMalloc ... out of memory` inside `model.load`
+(`glimmer_model.hpp:235`). With two cards the planner splits the layers byte-balanced (7.34 + 7.28 GiB) and
+puts part of the FFN on the CPU: **31 layers** (2,375 groups, 12,301.8 MiB in RAM) at Q8_0, **48 layers**
+(3,693 groups, 36,006.8 MiB) at BF16. One host worker on the i3; 61 GiB RAM is enough, SSD is not used.
+
+Verification (2x RX 570, 61 GB RAM, greedy):
+
+| Test | Q8_0 (27.6 GiB) | BF16 (51.9 GiB) |
+| --- | --- | --- |
+| "The capital of France is" (5 tokens), 16 generated | coherent (same family of answers) | `The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is Madrid.` |
+| Same run twice | deterministic | deterministic |
+| 81-token prompt, 8 generated | coherent | `The city has many parks and gardens.` |
+| Prefill | ~1.2 tok/s | 0.9-1.0 tok/s |
+| Decode | **0.9 tok/s** (1.14 s per token) | **0.27 tok/s** (3.2-3.7 s per token) |
+
+Decode is CPU-bound: every token reads the CPU-held FFN weights (12.3 GiB at Q8_0, 36.0 GiB at BF16) at i3
+memory bandwidth; Q8_0 is ~3.3x faster than BF16 and is the build to use on this box.
+
+Running under `strata launch` (Control 0.1.96): a shape component `glimmer` (component id `strata-glimmer`,
+arch `muse-glimmer`, package `components/shapes/glimmer/engine/<ver>-linux-x86_64-hip`) with a wrapper that
+execs the local binary in the image and whitelists `GLIMMER_*` env. Control's plan omitted two things that
+must be added to the run config: `--gpus 2` and `env: {"HIP_VISIBLE_DEVICES": "0,1"}`. Control also looks for
+the pack under `models/glimmer-<BUILD>`; a symlink to the real folder is enough. The tokenizer is written by
+`strata-glimmer --export-tokenizer <model> <dir>`. The saved preset is `glimmer-q8_0-8k` (ctx 8192, port 8091,
+`reasoning_effort` max).
+
+
 ## NemoChonk ncx runtime (branch `gfx803-nemochonk`)
 
 The same standalone HIP `ncx` runtime (`strata-nemochonk`) runs NemoChonk-Nano-95B-A7B on gfx803:
@@ -138,19 +191,8 @@ NemoChonk IQ2_XS/Compact/Ultra, 1 GPU + 4 CPU threads, KV q8_0):
 
 Measured (NemoChonk-Nano-95B-A7B GSQ-RCO-IQ2_XS 28.95 GiB, ctx 128K, KV q8_0): **26.36 prefill /
 14.82 decode t/s** with the tuned preset, **26.21 / 14.26 t/s** with only `--kv q8_0 --ram-gib 28.94`
-(profile defaults); quality suite 23/23.
-
-**Two-GPU peer pool** (`--peer-device 1 --peer-pool`, `NCX_PEER_POOL=1`, `HIP_VISIBLE_DEVICES=0,1`)
-works on this port for GGUF IQ packs: GPU1 holds a 7.35 GiB expert shard, GPU0 keeps its pool, the
-rows travel over pinned-host staging (no P2P on this Intel host). Measured at 128K: **29.0 prefill /
-14.7 decode t/s** (line protocol; single card 26.4 / 14.8) and **22.6 / 11.3 t/s** through Control
-(single card 16.2 / 10.0). Quality 23/23; output tokens match the single-card run.
-
-The peer path used to return token 0 on GGUF IQ packs: `PeerExperts::dispatch` launched the IQ
-kernels before the engine had set the layer's codec pair (`set_gguf_iq_layer_codes`), so GPU1 decoded
-the layer with the *previous* layer's IQ codec (GSQ-RCO packs mix IQ2_XXS / IQ2_XS / IQ1_M across
-layers). The fix sets the codes in `Engine::forward` right before `peer->dispatch`; `NCX_PEER_DBG=1`
-prints the first two peer layers (pair counts, NaN counts of the landing rows, descriptor offsets).
+(profile defaults); quality suite 23/23. The 2-GPU peer-POOL path (`--peer-device 1 --peer-pool`) is
+not usable on this port yet: it is fast (36.7/22.8 t/s) but returns token 0 on the GGUF IQ build.
 
 ## Limits
 
@@ -161,6 +203,9 @@ prints the first two peer layers (pair counts, NaN counts of the landing rows, d
 - Q4S: parity passes (`q4s_parity` 4/4 at 0 ULP, `q4s_layout_cpu_test`), but decode is slower than GGUF.
 - qwen35moe (Qwen3.6/Ornith): compiles only with `-DSTRATA_ENABLE_GFX906_QWEN35=ON`; at runtime it is
   blocked by 1024-thread blocks (gfx803 allows at most 256 threads per workgroup).
+- Muse-Glimmer: no Vision (`--mmproj`) and no DFlash-2 (`--draft`) on gfx803 (the planner puts vision on the
+  CPU and the companions were not fetched); decoding is 0.9 tok/s at Q8_0 (12 GiB FFN in RAM) and 0.27 tok/s at
+  BF16 (36 GiB), both CPU-bound.
 - No pictures: the local package has no `strata-vision`.
 
 ## Troubleshooting
