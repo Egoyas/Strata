@@ -171,7 +171,7 @@ the pack under `models/glimmer-<BUILD>`; a symlink to the real folder is enough.
 `reasoning_effort` max).
 
 
-## NemoChonk ncx runtime (branch `gfx803-nemochonk`)
+## NemoChonk ncx runtime (branch `gfx803-nemochonk-0246-merged`)
 
 The same standalone HIP `ncx` runtime (`strata-nemochonk`) runs NemoChonk-Nano-95B-A7B on gfx803:
 
@@ -191,8 +191,15 @@ NemoChonk IQ2_XS/Compact/Ultra, 1 GPU + 4 CPU threads, KV q8_0):
 
 Measured (NemoChonk-Nano-95B-A7B GSQ-RCO-IQ2_XS 28.95 GiB, ctx 128K, KV q8_0): **26.36 prefill /
 14.82 decode t/s** with the tuned preset, **26.21 / 14.26 t/s** with only `--kv q8_0 --ram-gib 28.94`
-(profile defaults); quality suite 23/23. The 2-GPU peer-POOL path (`--peer-device 1 --peer-pool`) is
-not usable on this port yet: it is fast (36.7/22.8 t/s) but returns token 0 on the GGUF IQ build.
+(profile defaults); quality suite 23/23.
+
+The branch `gfx803-nemochonk-0246-merged` carries that measured profile and the HIP peer pool on top of
+upstream **v0.2.46** (the upstream ncx fixes for host-KV faults past 8192 tokens and the GPU-TLB flush on
+elastic remap are included). The 2-GPU peer-POOL path works on the GSQ-RCO GGUF builds there
+(`--peer-device 1 --peer-pool`): GPU1 holds 3,936 experts (7.65 GiB), GPU0 a 1,705-hot + 40-scratch pool
+(3.08 GiB) with 20.21 GiB of experts pinned in RAM, and a 20-token prompt + 8 generated tokens on
+IQ2_S 128K measured **12.7 tok/s prefill / 12.9 tok/s decode** with the served preset.
+
 
 ## Limits
 
