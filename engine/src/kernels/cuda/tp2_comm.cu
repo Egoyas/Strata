@@ -33,6 +33,35 @@ struct ScopedDev {
     }
 };
 
+#if defined(__HIPCC__)
+// gfx803/gfx906 HIP compat build: PTX system-scope atomics and CUDA __ldcv/__stwt do not exist on AMDGPU.
+// System-memory visibility comes from __threadfence_system(); volatile loads/stores bypass L1 on gfx803.
+__device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t* p) {
+    const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(p);
+    __threadfence_system();
+    return v;
+}
+
+__device__ __forceinline__ void st_rel_sys_u32(uint32_t* p, uint32_t v) {
+    __threadfence_system();
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+}
+
+template <typename T>
+__device__ __forceinline__ T ld_cv_tp2(const T* p) {
+    T v;
+    const volatile uint32_t* s = reinterpret_cast<const volatile uint32_t*>(p);
+    uint32_t* d = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+    for (int i = 0; i < (int) (sizeof(T) / 4); ++i) d[i] = s[i];
+    return v;
+}
+
+template <typename T>
+__device__ __forceinline__ void stwt_tp2(T* p, const T& v) {
+    *p = v;
+}
+#else
 __device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t* p) {
     uint32_t v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
@@ -52,6 +81,13 @@ __device__ __forceinline__ void st_rel_sys_u32(uint32_t* p, uint32_t v) {
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 #endif
 }
+
+template <typename T>
+__device__ __forceinline__ T ld_cv_tp2(const T* p) { return __ldcv(p); }
+
+template <typename T>
+__device__ __forceinline__ void stwt_tp2(T* p, const T& v) { __stwt(p, v); }
+#endif
 
 static constexpr int kRowFlagStrideU32 = 16;  // 64B cache line per row flag
 
@@ -98,11 +134,11 @@ __global__ void __launch_bounds__(256) tp2_allreduce_graph_kernel(
     const float4* __restrict__ src4 = reinterpret_cast<const float4*>(r_buf);
     float4* __restrict__ dst4 = reinterpret_cast<float4*>(p_mail);
     for (int i = tid; i < n4; i += 256) {
-        __stwt(&dst4[i], src4[i]);
+        stwt_tp2(&dst4[i], src4[i]);
     }
     const int tail_base = n4 << 2;
     for (int i = tail_base + tid; i < cols; i += 256) {
-        __stwt(&p_mail[i], r_buf[i]);
+        stwt_tp2(&p_mail[i], r_buf[i]);
     }
 
     __syncthreads();
@@ -132,12 +168,12 @@ __global__ void __launch_bounds__(256) tp2_allreduce_graph_kernel(
         const float4* __restrict__ rcv4 = reinterpret_cast<const float4*>(m_mail);
         for (int i = tid; i < n4; i += 256) {
             const float4 a = buf4[i];
-            const float4 b = __ldcv(&rcv4[i]);
+            const float4 b = ld_cv_tp2(&rcv4[i]);
             buf4[i] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y),
                                   __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
         }
         for (int i = tail_base + tid; i < cols; i += 256) {
-            r_buf[i] = __fadd_rn(r_buf[i], __ldcv(&m_mail[i]));
+            r_buf[i] = __fadd_rn(r_buf[i], ld_cv_tp2(&m_mail[i]));
         }
     }
 
