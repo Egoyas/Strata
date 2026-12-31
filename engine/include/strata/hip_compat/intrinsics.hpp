@@ -168,11 +168,7 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
     require_full_wave_mask(mask);
     const unsigned u = static_cast<unsigned>(value);
     unsigned m = 0xffffffffu;
-#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
     if (all_sync(mask, (value >= -256) & (value < 256))) {
-#else
-    if (__all((value >= -256) & (value < 256))) {
-#endif
 #pragma unroll
         for (int b = 0; b < 9; ++b) {
             const unsigned bit = (u >> b) & 1u;
@@ -186,7 +182,6 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
         const unsigned bal = ballot_sync(mask, static_cast<int>(bit));
         m &= bit ? bal : ~bal;
     }
-#endif
     return m;
 }
 
