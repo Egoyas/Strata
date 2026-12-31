@@ -224,6 +224,7 @@ if(NOT NEMOCHONK_HIP)
   target_link_libraries(ncx PRIVATE CUDA::cublasLt)
 endif()
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -freciprocal-math -ffp-contract=fast -fno-math-errno -fgpu-flush-denormals-to-zero>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${NEMOCHONK_PTXAS_VERBOSE}>>:--ptxas-options=-v>)
 # `--version` prints the shared engine version (engine/CMakeLists.txt), as build.py and verify_pkg.py check
 target_compile_definitions(ncx PRIVATE NCX_VERSION="${NEMOCHONK_VERSION}")

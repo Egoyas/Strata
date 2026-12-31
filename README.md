@@ -239,6 +239,9 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 | **Apple Silicon · M1 or newer** · macOS | [Mac setup](docs/MAC.md) |
 | **NVIDIA DGX Spark** · Linux ARM64 | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
 
+**AMD Polaris (gfx803, community port):** RX 470/480/570/580/590 build from source and run
+Qwen4-35B-A3B at up to 128K context — [docs/AMD_GFX803.md](docs/AMD_GFX803.md).
+
 <a id="using-it"></a>
 
 ## Tools
