@@ -33,7 +33,11 @@
 #include "strata/prefill/moe_fused_iq.hpp"
 #endif
 
+#if defined(__HIPCC__)
+#include <hip/hip_bf16.h>
+#else
 #include <cuda_bf16.h>
+#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -69,7 +73,13 @@ struct ScopedCudaDev {
 
 __device__ __forceinline__ float tp2_sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ uint16_t tp2_f16(float x) { return __half_as_ushort(__float2half_rn(x)); }
-__device__ __forceinline__ uint16_t tp2_bf16(float x) { return __bfloat16_as_ushort(__float2bfloat16_rn(x)); }
+__device__ __forceinline__ uint16_t tp2_bf16(float x) {
+#if defined(__HIPCC__)
+    return __bfloat16_as_ushort(__float2bfloat16(x));
+#else
+    return __bfloat16_as_ushort(__float2bfloat16_rn(x));
+#endif
+}
 
 __device__ __forceinline__ float tp2_warp_sum(float v) {
 #pragma unroll
