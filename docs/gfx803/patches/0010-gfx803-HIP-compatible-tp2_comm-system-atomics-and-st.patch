@@ -1,0 +1,97 @@
+From 2aa1e55be1fd1b9c0bc759b74202a57631cd56af Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
+ =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
+Date: Thu, 31 Dec 2026 19:37:03 +0300
+Subject: [PATCH 10/13] gfx803: HIP-compatible tp2_comm system atomics and
+ streaming loads/stores
+
+---
+ engine/src/kernels/cuda/tp2_comm.cu | 44 ++++++++++++++++++++++++++---
+ 1 file changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/kernels/cuda/tp2_comm.cu b/engine/src/kernels/cuda/tp2_comm.cu
+index 1f640586e..8fc7b8d9e 100644
+--- a/engine/src/kernels/cuda/tp2_comm.cu
++++ b/engine/src/kernels/cuda/tp2_comm.cu
+@@ -33,6 +33,35 @@ struct ScopedDev {
+     }
+ };
+ 
++#if defined(__HIPCC__)
++// gfx803/gfx906 HIP compat build: PTX system-scope atomics and CUDA __ldcv/__stwt do not exist on AMDGPU.
++// System-memory visibility comes from __threadfence_system(); volatile loads/stores bypass L1 on gfx803.
++__device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t* p) {
++    const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(p);
++    __threadfence_system();
++    return v;
++}
++
++__device__ __forceinline__ void st_rel_sys_u32(uint32_t* p, uint32_t v) {
++    __threadfence_system();
++    *reinterpret_cast<volatile uint32_t*>(p) = v;
++}
++
++template <typename T>
++__device__ __forceinline__ T ld_cv_tp2(const T* p) {
++    T v;
++    const volatile uint32_t* s = reinterpret_cast<const volatile uint32_t*>(p);
++    uint32_t* d = reinterpret_cast<uint32_t*>(&v);
++#pragma unroll
++    for (int i = 0; i < (int) (sizeof(T) / 4); ++i) d[i] = s[i];
++    return v;
++}
++
++template <typename T>
++__device__ __forceinline__ void stwt_tp2(T* p, const T& v) {
++    *p = v;
++}
++#else
+ __device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t* p) {
+     uint32_t v;
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+@@ -53,6 +82,13 @@ __device__ __forceinline__ void st_rel_sys_u32(uint32_t* p, uint32_t v) {
+ #endif
+ }
+ 
++template <typename T>
++__device__ __forceinline__ T ld_cv_tp2(const T* p) { return __ldcv(p); }
++
++template <typename T>
++__device__ __forceinline__ void stwt_tp2(T* p, const T& v) { __stwt(p, v); }
++#endif
++
+ static constexpr int kRowFlagStrideU32 = 16;  // 64B cache line per row flag
+ 
+ // Multi-CTA (1 CTA per row, 256 threads/CTA) fused graph-capturable AllReduce for n_rows <= 32, cols <= 2048.
+@@ -98,11 +134,11 @@ __global__ void __launch_bounds__(256) tp2_allreduce_graph_kernel(
+     const float4* __restrict__ src4 = reinterpret_cast<const float4*>(r_buf);
+     float4* __restrict__ dst4 = reinterpret_cast<float4*>(p_mail);
+     for (int i = tid; i < n4; i += 256) {
+-        __stwt(&dst4[i], src4[i]);
++        stwt_tp2(&dst4[i], src4[i]);
+     }
+     const int tail_base = n4 << 2;
+     for (int i = tail_base + tid; i < cols; i += 256) {
+-        __stwt(&p_mail[i], r_buf[i]);
++        stwt_tp2(&p_mail[i], r_buf[i]);
+     }
+ 
+     __syncthreads();
+@@ -132,12 +168,12 @@ __global__ void __launch_bounds__(256) tp2_allreduce_graph_kernel(
+         const float4* __restrict__ rcv4 = reinterpret_cast<const float4*>(m_mail);
+         for (int i = tid; i < n4; i += 256) {
+             const float4 a = buf4[i];
+-            const float4 b = __ldcv(&rcv4[i]);
++            const float4 b = ld_cv_tp2(&rcv4[i]);
+             buf4[i] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y),
+                                   __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+         }
+         for (int i = tail_base + tid; i < cols; i += 256) {
+-            r_buf[i] = __fadd_rn(r_buf[i], __ldcv(&m_mail[i]));
++            r_buf[i] = __fadd_rn(r_buf[i], ld_cv_tp2(&m_mail[i]));
+         }
+     }
+ 
+-- 
+2.55.0.windows.5
+

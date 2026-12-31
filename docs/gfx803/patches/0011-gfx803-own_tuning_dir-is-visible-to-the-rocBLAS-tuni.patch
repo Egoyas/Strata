@@ -1,0 +1,70 @@
+From 6f499da224e0cdc19d538a9f4632264bae9f48c7 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=D0=90=D0=BB=D0=B5=D0=BA=D1=81=D0=B0=D0=BD=D0=B4=D1=80=20?=
+ =?UTF-8?q?=D0=AF=D0=B4=D1=80=D0=BE=D0=B2?= <egoyas@mail.ru>
+Date: Thu, 31 Dec 2026 19:40:03 +0300
+Subject: [PATCH 11/13] gfx803: own_tuning_dir is visible to the rocBLAS tuning
+ path (0.2.48 q4_lite build fix)
+
+---
+ engine/src/prefill/gemm.cu | 38 +++++++++++++++++++-------------------
+ 1 file changed, 19 insertions(+), 19 deletions(-)
+
+diff --git a/engine/src/prefill/gemm.cu b/engine/src/prefill/gemm.cu
+index 50a7c3694..337efa296 100644
+--- a/engine/src/prefill/gemm.cu
++++ b/engine/src/prefill/gemm.cu
+@@ -426,6 +426,25 @@ void note(cublasStatus_t s, const char* what) {
+     if (s != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d (continuing)\n", what, (int) s);
+ }
+ 
++// The engine package's own tuning folder (<engine folder>/tuning), for a start that did not come through the launcher (a hand-made
++// config, a CLI run): without a table the prompt GEMMs fall back to plain hipBLAS and a Strix Halo reads prompts at half speed
++// (340 against 690 tok/s, IQ3_S 4K).  The launcher sets STRATA_HIPBLASLT_TUNING itself; this is the same table found by the engine.
++std::string own_tuning_dir() {
++#if defined(_WIN32)
++    char p[4096] = {};
++    const DWORD n = GetModuleFileNameA(nullptr, p, (DWORD) sizeof(p));
++    std::string s(p, n);
++    const size_t k = s.find_last_of("\\/");
++    return k == std::string::npos ? std::string() : s.substr(0, k + 1) + "tuning/";
++#else
++    char p[4096] = {};
++    const ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);
++    std::string s(p, n > 0 ? (size_t) n : 0);
++    const size_t k = s.find_last_of('/');
++    return k == std::string::npos ? std::string() : s.substr(0, k + 1) + "tuning/";
++#endif
++}
++
+ #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+ struct HipLtCallKey {
+     strata::prefill::hipblaslt::InputType type;
+@@ -521,25 +540,6 @@ struct HipLtDescriptors {
+     }
+ };
+ 
+-// The engine package's own tuning folder (<engine folder>/tuning), for a start that did not come through the launcher (a hand-made
+-// config, a CLI run): without a table the prompt GEMMs fall back to plain hipBLAS and a Strix Halo reads prompts at half speed
+-// (340 against 690 tok/s, IQ3_S 4K).  The launcher sets STRATA_HIPBLASLT_TUNING itself; this is the same table found by the engine.
+-std::string own_tuning_dir() {
+-#if defined(_WIN32)
+-    char p[4096] = {};
+-    const DWORD n = GetModuleFileNameA(nullptr, p, (DWORD) sizeof(p));
+-    std::string s(p, n);
+-    const size_t k = s.find_last_of("\\/");
+-    return k == std::string::npos ? std::string() : s.substr(0, k + 1) + "tuning/";
+-#else
+-    char p[4096] = {};
+-    const ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);
+-    std::string s(p, n > 0 ? (size_t) n : 0);
+-    const size_t k = s.find_last_of('/');
+-    return k == std::string::npos ? std::string() : s.substr(0, k + 1) + "tuning/";
+-#endif
+-}
+-
+ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t workspace_bytes) {
+     std::string path_own;
+     const char* path = std::getenv("STRATA_HIPBLASLT_TUNING");
+-- 
+2.55.0.windows.5
+
