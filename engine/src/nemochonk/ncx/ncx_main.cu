@@ -599,6 +599,15 @@ static bool want_elastic_kv_budget(double budget_gib, int ctx, bool integrated =
 #endif
 }
 
+static bool hip_elastic_pool_enabled() {
+#if defined(STRATA_USE_HIP)
+    const char* v = std::getenv("NCX_ELASTIC_POOL");
+    return v && std::atoi(v) != 0;
+#else
+    return false;
+#endif
+}
+
 // Layer split: the thread that owns the next stage's engine (its GPU is current there, its thread_local kernel scratch is its own). Jobs run in order.
 struct SplitWorker {
     std::mutex mu;
@@ -4886,7 +4895,7 @@ void Engine::setup_experts() {
     // physical handles directly into KvArena via take_chunk() / give_chunk() (--kv-grow) with zero driver churn.
 #if defined(STRATA_USE_HIP)
     const size_t pool_chunk_hint = 64ull << 20;
-    const bool want_pool_vmm = kv_elastic;
+    const bool want_pool_vmm = kv_elastic || (elastic_kv && hip_elastic_pool_enabled());
 #else
     const size_t pool_chunk_hint = 16ull << 20;
     const bool want_pool_vmm = kv_elastic || vision_ondemand_gpu;
@@ -6294,9 +6303,33 @@ void Engine::kv_ensure(int upto) {
     if (!elastic_kv) return;
     // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
     const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
-    bool need_flush = false;
+    const size_t ch = ncx::ElasticBuf::chunk_size();
+    size_t need_bytes = 0;
     for (size_t i = 0; i < ekv.size(); ++i) {
-        if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()), &need_flush)) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+        const size_t target = std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes());
+        const size_t want = std::min(ekv[i].reserved_bytes(), ((target + ch - 1) / ch) * ch);
+        if (want > ekv[i].mapped_bytes()) need_bytes += want - ekv[i].mapped_bytes();
+    }
+    if (need_bytes > 0 && pool_elastic && !pp_on) {
+        const size_t margin = 128ull << 20;
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        if (fb < need_bytes + margin) shrink_hot_pool_for_kv(need_bytes + margin - fb);
+    }
+    bool need_flush = false;
+    auto do_ensure = [&]() -> bool {
+        for (size_t i = 0; i < ekv.size(); ++i)
+            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()), &need_flush)) return false;
+        return true;
+    };
+    if (!do_ensure()) {
+        if (pool_elastic && !pp_on) {
+            shrink_hot_pool_for_kv(need_bytes + (256ull << 20));
+            if (!do_ensure()) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+        } else {
+            std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m);
+            std::exit(2);
+        }
     }
     if (need_flush) {
         if (!ncx::ElasticBuf::flush_tlb()) {
@@ -8928,6 +8961,8 @@ void Engine::reset() {
     }
     kv_trim();
     trim_slot(0);
+    // With NCX_ELASTIC_POOL=1 the pool is VMM-backed even when kv_elastic is off: restore any trimmed hot slots on reset.
+    if (pool_elastic && !kv_elastic && tier.nhot_active < tier.nhot) restore_hot_pool_after_kv();
 }
 
 void Engine::trim_slot(int i, int keep, bool restore) {

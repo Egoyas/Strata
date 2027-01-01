@@ -77,7 +77,13 @@ void Engine::setup_experts_peer() {
         size_t b1 = t1;
         if (vram_cap1_gib > 0) b1 = std::min<size_t>(t1, (size_t)(vram_cap1_gib * 1073741824.0));
         const size_t used1 = t1 - f1;
-        const size_t reserve1 = (size_t)(0.375 * 1073741824.0) + (96ull << 20);
+        // NCX_PEER_RESERVE_GIB / NCX_PEER_RESERVE_MIB: slack kept free on the peer card (defaults 0.375 GiB + 96 MiB).
+        // Lower values fit more static experts on GPU1; the transport buffers are already allocated by then.
+        double r1_gib = 0.375;
+        if (const char* v = std::getenv("NCX_PEER_RESERVE_GIB")) r1_gib = std::max(0.0, std::atof(v));
+        size_t r1_mib = 96;
+        if (const char* v = std::getenv("NCX_PEER_RESERVE_MIB")) r1_mib = (size_t)std::max(0, std::atoi(v));
+        const size_t reserve1 = (size_t)(r1_gib * 1073741824.0) + (r1_mib << 20);
         cap[1] = b1 > used1 + reserve1 ? b1 - used1 - reserve1 : 0;
     }
     double share0 = peer_share0 > 0 ? peer_share0 : 0.25;
