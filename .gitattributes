@@ -37,3 +37,8 @@ engine/third_party/strata-gguf-py/** text eol=lf
 # the image gate's recorded data (merges with their ranks, expected token ids, table hashes) is read byte for byte by the test programs
 # (terminal/tools/test_te_tokenizer.py: a CR at a line end made every merge unknown on a Windows checkout); never convert its line endings
 terminal/tools/image/gate/data/** -text
+
+# the gfx803 patch series is applied with `git am --keep-cr`: patch 0008 carries the CRLF block of
+# engine/CMakeLists.txt (its blob stores CRLF), and autocrlf/mailinfo must not touch a single byte
+# of the series (a stripped CR makes 0008 fail to apply); never convert these files' line endings
+docs/gfx803/patches/** -text
